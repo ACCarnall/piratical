@@ -23,7 +23,7 @@ from jwst.pipeline import Spec2Pipeline
 from jwst.pipeline import Spec3Pipeline
 
 
-class nirspec_archival_pipeline:
+class piratical_pipeline:
     """
     Code to return reduced version of all NIRSpec MSA data for an input
     source catalogue.
@@ -669,7 +669,8 @@ class nirspec_archival_pipeline:
 
         return spec1d
 
-    def extract_1d(self, s2d_file, y_centroid=None, y_tolerance=2, width_pix=51):
+    def extract_1d(self, s2d_file, y_centroid=None, y_tolerance=2,
+                   y_max_width=2, width_pix=51):
         print(s2d_file)
         reduced = datamodels.open(s2d_file)
 
@@ -737,7 +738,8 @@ class nirspec_archival_pipeline:
         # Fit the 1D extraction profile
         result = minimize(self._chisq, [1., y_start, 1.],
                           args=[x, profile, y_start],
-                          bounds=[(None, None), (y_start-5, y_start+5), (0, 3)])
+                          bounds=[(None, None), (y_start-5, y_start+5),
+                                  (0, y_max_width)])
 
         y_mod = self._model(result["x"], x)
         weights_collapsed = y_mod/np.sum(y_mod)
