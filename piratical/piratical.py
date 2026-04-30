@@ -64,6 +64,7 @@ class piratical_pipeline:
         self.match_radius = match_radius
 
         self.catalogue = Table.read(self.catalogue_name)
+        #self.cwd = os.getcwd()
 
         # Change id column to ID if needed for later matching
         if ("id" in self.catalogue.columns
@@ -114,15 +115,13 @@ class piratical_pipeline:
 
         # Don't remake the nirspec exposures catalogue if it exists
         if os.path.exists("all_exposures.fits"):
-            print("\n")
-            print("all_exposures.fits exists, skipping MAST query.")
+            print("\nall_exposures.fits exists, skipping MAST query.")
             print("To pull new MAST obs delete this file and run again.\n")
 
             self.all_exp = Table.read("all_exposures.fits").to_pandas()
             return
 
-        print("\n")
-        print("Querying MAST for all NIRSpec exposures...\n")
+        print("\nQuerying MAST for all NIRSpec exposures...\n")
 
         # Controls what's printed to terminal whilst the query is running
         fmt_str = "%(module)s.%(funcName)s : %(levelname)s : %(message)s"
@@ -185,8 +184,7 @@ class piratical_pipeline:
     def pull_msa_files(self):
 
         if os.path.exists("nirspec_msa_all_objects.fits"):
-            print("\n")
-            print("nirspec_msa_all_objects.fits exists, skipping MSA download.")
+            print("\nnirspec_msa_all_objects.fits exists, skipping MSA download.")
             print("To re-process MSA files delete this file and run again.\n")
             return
 
@@ -194,8 +192,7 @@ class piratical_pipeline:
         msa_files = self.all_exp["msametfl"]
         msa_files = msa_files.drop_duplicates().str.decode('utf-8').values
 
-        print("\n")
-        print("Downloading MSA files from MAST...\n")
+        print("\nDownloading MSA files from MAST...\n")
 
         # Pull all msa metafiles from MAST
         for i in range(len(msa_files)):
@@ -212,8 +209,7 @@ class piratical_pipeline:
 
         msa_files = glob.glob("msa_files/jw*")
 
-        print("\n")
-        print("Processing MSA files...\n")
+        print("\nProcessing MSA files...\n")
 
         # Merge all msa files to one catalogue
         for i in range(len(msa_files)):
@@ -358,6 +354,9 @@ class piratical_pipeline:
         self.req_l2_asn_files = self.all_exp[mask]["asntable"]
         self.req_l2_asn_files = self.req_l2_asn_files.str.decode("utf-8").values
 
+        # Drop duplicates
+        self.uncal_files = list(dict.fromkeys(self.uncal_files))
+
         # Download uncal files for each exposure
         for i in range(len(self.uncal_files)):
 
@@ -382,7 +381,6 @@ class piratical_pipeline:
                 print("Downloading rate file", i + 1,"of",
                       len(self.uncal_files))
 
-                print(self.uncal_files[i][:-10] + "rate.fits")
                 os.system("curl -H --globoff --location-trusted -f "
                           + "--progress-bar --output ./rate_files/"
                           + self.uncal_files[i][:-10] + "rate.fits"
@@ -403,8 +401,7 @@ class piratical_pipeline:
         if self.skip_l1_pipeline:
             return
 
-        print("\n")
-        print("Running level 1 pipeline...\n")
+        print("\nRunning level 1 pipeline...\n")
 
         for file in self.uncal_files:
 
@@ -432,7 +429,7 @@ class piratical_pipeline:
 
             pipe.run("uncal_files/" + file)
 
-        os.system("rm uncal_files/*rateints.fits")
+            os.system("rm rate_files/*rateints.fits")
 
     def run_l2_pipeline(self):
 
@@ -480,8 +477,7 @@ class piratical_pipeline:
 
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
-        print("\n")
-        print("Running level 2 pipeline...\n")
+        print("\nRunning level 2 pipeline...\n")
 
         # Load up association files
         asc2_list = glob.glob("rate_files/*_spec2_*_asn.json")
@@ -557,8 +553,7 @@ class piratical_pipeline:
                     + '", "exptype": "science"}]}]}\n')
             f.close()
 
-        print("\n")
-        print("Running level 3 pipeline...\n")
+        print("\nRunning level 3 pipeline...\n")
 
         # Load up L3 association files
         asc3_list = glob.glob("cal_files/*_spec3_asn.json")
@@ -580,11 +575,6 @@ class piratical_pipeline:
             prod = glob.glob("s2d_files/" + filebase[i] + "*"
                              + self.matched["source_id"].iloc[i].astype(str)
                              + "_s2d.fits")
-
-            print(prod[0],
-                  self.matched["ID"].iloc[i].astype(str),
-                  filebase[i],
-                  self.matched["grating"].iloc[i])
 
             os.system("mv " + prod[0] + " s2d_files/"
                       + self.matched["ID"].iloc[i].astype(str) + "_"
@@ -671,7 +661,7 @@ class piratical_pipeline:
 
     def extract_1d(self, s2d_file, y_centroid=None, y_tolerance=2,
                    y_max_width=2, width_pix=51):
-        print(s2d_file)
+
         reduced = datamodels.open(s2d_file)
 
         self.y_tolerance = y_tolerance
@@ -758,7 +748,12 @@ class piratical_pipeline:
         #spec1d = np.c_[wavs, extr, extr_err]
         #spec1d = spec1d[mask, :]
 
-        return spec1d, result, profile
+        self.spec1d = spec1d
+        self.result = result
+        self.profile = profile
+
+        np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8]+ "x1d.txt",
+                    spec1d)
 
     def post_pipeline_analysis(self):
         s2d_file_list = glob.glob("s2d_files/*_s2d.fits")
@@ -771,83 +766,83 @@ class piratical_pipeline:
                 continue
 
             # Do 1D extraction
-            spec1d, result, profile = self.extract_1d(s2d_file)
+            self.extract_1d(s2d_file)
+            self.make_plot(s2d_file)
 
-            # Make plot
-            reduced = datamodels.open(s2d_file)
-            # Units are inconsistent between output files, fix to cgs
-            photmjsr = reduced.meta.photometry.conversion_megajanskys
+    def make_plot(self, s2d_file):
+        # Make plot
+        reduced = datamodels.open(s2d_file)
+        # Units are inconsistent between output files, fix to cgs
+        photmjsr = reduced.meta.photometry.conversion_megajanskys
 
-            wavs = self._get_wavs(reduced)*10000
-            spec2d = reduced.data*10**-17*2.9979*10**18/wavs**2/photmjsr
-            spec2d_err = reduced.err*10**-17*2.9979*10**18/wavs**2/photmjsr
-            spec2d_err[spec2d_err == 0] = np.nan
+        wavs = self._get_wavs(reduced)*10000
+        spec2d = reduced.data*10**-17*2.9979*10**18/wavs**2/photmjsr
+        spec2d_err = reduced.err*10**-17*2.9979*10**18/wavs**2/photmjsr
+        spec2d_err[spec2d_err == 0] = np.nan
 
-            x = np.arange(spec2d.shape[0])
+        x = np.arange(spec2d.shape[0])
 
-            plt.figure(figsize=(12, 5))
-            gs = mpl.gridspec.GridSpec(3, 7, hspace=0.1, wspace=0.1)
+        plt.figure(figsize=(12, 5))
+        gs = mpl.gridspec.GridSpec(3, 7, hspace=0.1, wspace=0.1)
 
-            # profile plot in bottom right
-            profile = profile.astype('float64')
-            profile[np.isnan(profile)] = 0
-            ax_profile = plt.subplot(gs[-1,6])
-            ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
-                              orientation='horizontal')
-            ax_profile.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
-                               label="actual extraction centroid")
-            ax_profile.set_yticklabels([])
+        # profile plot in bottom right
+        profile = profile.astype('float64')
+        profile[np.isnan(profile)] = 0
+        ax_profile = plt.subplot(gs[-1,6])
+        ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
+                            orientation='horizontal')
+        ax_profile.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
+                            label="actual extraction centroid")
+        ax_profile.set_yticklabels([])
 
-            # Save off 1D spectrum file
-            spec1d = spec1d[np.invert(np.isnan(spec1d[:, 1])), :]
-            np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8]+ "x1d.txt",
-                       spec1d)
+        # Save off 1D spectrum file
+        spec1d = spec1d[np.invert(np.isnan(spec1d[:, 1])), :]
 
-            # Plot 1D spectrum
-            ax = plt.subplot(gs[:-1,:6])
-            ax.plot(spec1d[:, 0], spec1d[:, 1]*10**19, color="dodgerblue")
-            ax.axhline(0, color='gray', ls='--', zorder=-1)
-            ax.fill_between(spec1d[:, 0], 0, spec1d[:, 2]*10**19,
-                            color='lightgray', zorder=-2)
+        # Plot 1D spectrum
+        ax = plt.subplot(gs[:-1,:6])
+        ax.plot(spec1d[:, 0], spec1d[:, 1]*10**19, color="dodgerblue")
+        ax.axhline(0, color='gray', ls='--', zorder=-1)
+        ax.fill_between(spec1d[:, 0], 0, spec1d[:, 2]*10**19,
+                        color='lightgray', zorder=-2)
 
-            ax.set_ylabel("$f_\lambda\ /\ \mathrm{10^{-19}"
-                          + "\ erg\ s^{-1}\ cm^{-2}\ \AA^{-1}}$")
+        ax.set_ylabel("$f_\lambda\ /\ \mathrm{10^{-19}"
+                        + "\ erg\ s^{-1}\ cm^{-2}\ \AA^{-1}}$")
 
-            ax.set_xlim(spec1d[0,0]-(spec1d[-1,0]-spec1d[0,0])*0.02,
-                        spec1d[-1,0]+(spec1d[-1,0]-spec1d[0,0])*0.02)
+        ax.set_xlim(spec1d[0,0]-(spec1d[-1,0]-spec1d[0,0])*0.02,
+                    spec1d[-1,0]+(spec1d[-1,0]-spec1d[0,0])*0.02)
 
-            mask = ((spec1d[:, 1] < np.nanmedian(spec1d[:, 1])
-                     + 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                    nan_policy="omit"))
-                    & (spec1d[:, 1] > np.nanmedian(spec1d[:, 1])
-                       - 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                      nan_policy="omit")))
+        mask = ((spec1d[:, 1] < np.nanmedian(spec1d[:, 1])
+                    + 1.426*5*median_abs_deviation(spec1d[:, 1],
+                                                nan_policy="omit"))
+                & (spec1d[:, 1] > np.nanmedian(spec1d[:, 1])
+                    - 1.426*5*median_abs_deviation(spec1d[:, 1],
+                                                    nan_policy="omit")))
 
-            ymax = 1.2*10**19*np.nanmax(spec1d[mask, 1])
+        ymax = 1.2*10**19*np.nanmax(spec1d[mask, 1])
 
-            ax.set_ylim(-0.1*ymax, ymax)
-            ax.set_title(s2d_file.split('/')[-1])
-            ax.set_xticklabels([])
+        ax.set_ylim(-0.1*ymax, ymax)
+        ax.set_title(s2d_file.split('/')[-1])
+        ax.set_xticklabels([])
 
-            # 2D plot panel
-            ax2 = plt.subplot(gs[-1,:6])
-            vmin = -1.426*median_abs_deviation(spec2d.flatten(),
-                                               nan_policy="omit")
-            vmax = 1.426*3*median_abs_deviation(spec2d.flatten(),
-                                                nan_policy="omit")
-            ax2.pcolor(np.tile(wavs, (spec2d.shape[0],1)),
-                       np.tile(np.arange(spec2d.shape[0]),
-                               (spec2d.shape[1],1)).T, spec2d,
-                       vmin=vmin, vmax=vmax, cmap='hot')
+        # 2D plot panel
+        ax2 = plt.subplot(gs[-1,:6])
+        vmin = -1.426*median_abs_deviation(spec2d.flatten(),
+                                            nan_policy="omit")
+        vmax = 1.426*3*median_abs_deviation(spec2d.flatten(),
+                                            nan_policy="omit")
+        ax2.pcolor(np.tile(wavs, (spec2d.shape[0],1)),
+                    np.tile(np.arange(spec2d.shape[0]),
+                            (spec2d.shape[1],1)).T, spec2d,
+                    vmin=vmin, vmax=vmax, cmap='hot')
 
-            ax2.set_xlabel("Wavelength / \AA")
-            ax2.set_xlim(ax.get_xlim())
+        ax2.set_xlabel("Wavelength / \AA")
+        ax2.set_xlim(ax.get_xlim())
 
-            ax2.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
-                        label="actual extraction centroid")
+        ax2.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
+                    label="actual extraction centroid")
 
-            ax2.set_facecolor('lightgray')
-            ax_profile.set_ylim(ax2.get_ylim())
+        ax2.set_facecolor('lightgray')
+        ax_profile.set_ylim(ax2.get_ylim())
 
-            plt.savefig("plots/" + s2d_file.split('/')[1][:-9] + ".pdf",
-                        bbox_inches="tight")
+        plt.savefig("plots/" + s2d_file.split('/')[1][:-9] + ".pdf",
+                    bbox_inches="tight")
