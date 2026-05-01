@@ -14,6 +14,8 @@ from scipy.optimize import minimize
 
 from astropy.io import fits
 from astropy.table import Table
+import astropy.units as u
+from astropy.coordinates import SkyCoord
 from mastquery import jwst as jwst_mq
 from astropy.time import Time
 
@@ -83,17 +85,11 @@ class piratical_pipeline:
 
         self.get_all_exposures()
         self.pull_msa_files()
+        self.aperature_match()
 
         out_cat_name = (self.catalogue_name.replace(".fits", "")
                                 + "_nirspec_observations.fits")
-
-        # Match with exposure table to find exposures object is in
-        os.system("stilts tmatch2 in1=" + self.catalogue_name
-                  + " in2=NIRSpec_all_observations_all_objects.fits out="
-                  + out_cat_name + " matcher=sky values1='ra dec'"
-                  + " values2='ra dec' params=" + str(self.match_radius)
-                  + " join=1and2 find=all")
-
+                                
         matched = Table.read(out_cat_name).to_pandas()
         matched["msa_file_met_id"] = matched["msa_file_met_id"].str.decode("utf-8")
         matched["grating"] = matched["grating"].str.decode("utf-8")
@@ -183,8 +179,8 @@ class piratical_pipeline:
 
     def pull_msa_files(self):
 
-        if os.path.exists("nirspec_msa_all_objects.fits"):
-            print("\nnirspec_msa_all_objects.fits exists, skipping MSA download.")
+        if os.path.exists("NIRSpec_all_observations_all_objects.fits"):
+            print("\nNIRSpec_all_observations_all_objects.fits exists, skipping MSA download.")
             print("To re-process MSA files delete this file and run again.\n")
             return
 
@@ -203,126 +199,124 @@ class piratical_pipeline:
             print("Downloading metafile", i + 1, "of", len(msa_files))
 
             os.system("curl -H --globoff --location-trusted -f --progress-bar "
-                      + "--output ./msa_files/" + msa_files[i]
-                      + " https://mast.stsci.edu/api/v0.1/Download/file"
-                      + "?uri=mast:JWST/product/" + msa_files[i])
+                    + "--output ./msa_files/" + msa_files[i]
+                    + " https://mast.stsci.edu/api/v0.1/Download/file"
+                    + "?uri=mast:JWST/product/" + msa_files[i])
 
         msa_files = glob.glob("msa_files/jw*")
 
         print("\nProcessing MSA files...\n")
 
         # Merge all msa files to one catalogue
+        matched_tables = []
         for i in range(len(msa_files)):
             print("Merging msa file", str(i + 1), "of", str(len(msa_files)))
-            if not os.path.exists(msa_files[i].split("/")[0]
-                                  + "/objects_with_meta_ids_"
-                                  + msa_files[i].split("/")[-1]):
 
-                # This next bit is maybe unnecessarily complicated?
-                # could maybe just pull the info from the shutter table
-                # ignoring the object table? Object coords are only in
-                # Object table though? Shutter coords in shutter table?
+            # This next bit is maybe unnecessarily complicated?
+            # could maybe just pull the info from the shutter table
+            # ignoring the object table? Object coords are only in
+            # Object table though? Shutter coords in shutter table?
 
-                # Read in the objects table
-                file = Table.read(msa_files[i], hdu=3)
-                file = file.to_pandas()
+            # Read in the objects table
+            file = Table.read(msa_files[i], hdu=3)
+            file = file.to_pandas()
 
-                # Add column containing msa file name object came from
-                file["msa_file"] = msa_files[i].split("/")[-1]
-                Table.from_pandas(file).write(msa_files[i].split("/")[0]
-                                              + "/objects_"
-                                              + msa_files[i].split("/")[-1],
-                                              overwrite=True)
+            # Add column containing msa file name object came from
+            file["msa_file"] = msa_files[i].split("/")[-1]
 
-                # Read in the shutter table
-                shut_file = Table.read(msa_files[i], hdu=2).to_pandas()
+            # Read in the shutter table
+            shut_file = Table.read(msa_files[i], hdu=2).to_pandas()
 
-                # Create unique id for each source in each msa config
-                source_id_meta_id = (shut_file["source_id"].astype(str) + "_"
-                                     + shut_file["msa_metadata_id"].astype(str))
+            # Create unique id for each source in each msa config
+            source_id_meta_id = (shut_file["source_id"].astype(str) + "_"
+                                + shut_file["msa_metadata_id"].astype(str))
 
-                shut_file["source_id_meta_id"] = source_id_meta_id
+            shut_file["source_id_meta_id"] = source_id_meta_id
 
-                # Create table containing each object in each msa config
-                col_list = ["source_id_meta_id"]
-                unique_shut_file = shut_file.drop_duplicates(subset=col_list)
+            # Create table containing each object in each msa config
+            col_list = ["source_id_meta_id"]
+            unique_shut_file = shut_file.drop_duplicates(subset=col_list)
 
-                unique_shut_file = unique_shut_file[["source_id",
-                                                     "msa_metadata_id"]]
+            unique_shut_file = unique_shut_file[["source_id",
+                                                "msa_metadata_id"]]
 
-                # Save to file
-                tosave = Table.from_pandas(unique_shut_file)
-                tosave.write(msa_files[i].split("/")[0] + "/shutters_"
-                             + msa_files[i].split("/")[-1], overwrite=True)
+            # Match object and shutter tables to find which objects
+            # are observed in which msa config
+            matched_table = pd.merge(file, shut_file, left_on="source_id", 
+                                    right_on="source_id", how="inner")
 
-                # Match object and shutter tables to find which objects
-                # are observed in which msa config
-                os.system("stilts tmatch2 in1=" + msa_files[i].split("/")[0]
-                          + "/objects_" + msa_files[i].split("/")[-1]
-                          + " in2=" + msa_files[i].split("/")[0] + "/shutters_"
-                          + msa_files[i].split("/")[-1] + " out="
-                          + msa_files[i].split("/")[0]
-                          + "/objects_with_meta_ids_"
-                          + msa_files[i].split("/")[-1]
-                          + " matcher=exact values1=source_id"
-                          + " values2=source_id join=1and2 find=all")
-
-            if i == 0:
-                msametfl_table = Table.read(msa_files[i].split("/")[0]
-                                            + "/objects_with_meta_ids_"
-                                            + msa_files[i].split("/")[-1])
-
-                msametfl_table = msametfl_table.to_pandas()
-
-            else:
-                single_table = Table.read(msa_files[i].split("/")[0]
-                                          + "/objects_with_meta_ids_"
-                                          + msa_files[i].split("/")[-1])
-
-                single_table = single_table.to_pandas()
-                msametfl_table = pd.concat([msametfl_table, single_table])
-
-        # rename and cut down columns
-        msametfl_table["source_id"] = msametfl_table["source_id_1"]
-        msametfl_table = msametfl_table[["source_id", "program", "ra", "dec",
-                                         "msa_metadata_id", "msa_file"]]
+            # rename and cut down columns
+            matched_table = matched_table[["source_id", "program", "ra", "dec",
+                                        "msa_metadata_id", "msa_file"]]
+            matched_tables.append(matched_table)
+                
+        # concatenate all tables
+        msametfl_table = pd.concat(matched_tables)
 
         # Unique ID for each source + msa config to merge with exp table
-        msa_file_met_id = (msametfl_table["msa_file"].str.decode('utf-8') + "_"
-                           + msametfl_table["msa_metadata_id"].astype(str))
+        msa_file_met_id = (msametfl_table["msa_file"].astype(str) + "_"
+                        + msametfl_table["msa_metadata_id"].astype(str))
 
         msametfl_table["msa_file_met_id"] = msa_file_met_id
 
-        Table.from_pandas(msametfl_table).write("nirspec_msa_all_objects.fits",
-                                                overwrite=True)
-
         # Merge table of objects+meta ids with table of exposures
-        os.system("stilts tmatch2 in1=nirspec_msa_all_objects.fits"
-                  + " in2=all_exposures.fits"
-                  + " out=all_objects_all_exposures.fits matcher=exact"
-                  + " values1=msa_file_met_id values2=msa_file_met_id"
-                  + " join=1and2 find=all")
+        all_exp = Table.read("all_exposures.fits").to_pandas()
+        all_exp["msa_file_met_id"] = all_exp["msa_file_met_id"].astype("str")
+        final = pd.merge(msametfl_table, all_exp, left_on="msa_file_met_id", 
+                        right_on="msa_file_met_id", how="inner")
+        Table.from_pandas(final).write("all_objects_all_exposures.fits", 
+                                    overwrite=True)
 
         # Cut merged table to unique obs+grating combos for each object
-        final = Table.read("all_objects_all_exposures.fits").to_pandas()
         final["unique"] = (final["source_id"].astype(str) + "_"
-                           + final["msametfl"].str.decode('utf-8') + "_"
-                           + final["grating"].str.decode('utf-8'))
+                        + final["msametfl"].astype(str) + "_"
+                        + final["grating"].astype(str))
 
         final.drop_duplicates(subset="unique", inplace=True)
 
         # Cut back to key columns and save to file
-        final["msa_file_met_id"] = final["msa_file_met_id_1"]
         final = final[["source_id", "program", "ra", "dec", "msa_metadata_id",
-                       "msa_file", "fileSetName", "grating", "title",
-                       "proposal_pi", "filter-pupil", "msa_file_met_id",
-                       "orig_msametfl", "asntable"]]
+                    "msa_file", "fileSetName", "grating", "title",
+                    "proposal_pi", "filter-pupil", "msa_file_met_id",
+                    "orig_msametfl", "asntable"]]
 
         tosave = Table.from_pandas(final)
         tosave.write("NIRSpec_all_observations_all_objects.fits",
-                     overwrite=True)
+                    overwrite=True)
 
         self.all_obs = final
+
+    def aperature_match(self):
+        out_cat_name = (self.catalogue_name.replace(".fits", "")
+                                + "_nirspec_observations.fits")
+
+        # Match with exposure table to find exposures object is in
+        cat = Table.read(self.catalogue_name).to_pandas()
+        all_obj = Table.read('NIRSpec_all_observations_all_objects.fits').to_pandas()
+        pos_cat = SkyCoord(
+            ra=np.array(cat['RA'])*u.degree, dec=np.array(cat['DEC'])*u.degree
+        )
+        pos_all_obj = SkyCoord(
+            ra=np.array(all_obj['ra'])*u.degree, dec=np.array(all_obj['dec'])*u.degree
+        )
+        idx_cat, idx_obj, d2d, d3d = pos_all_obj.search_around_sky(
+            pos_cat, self.match_radius*u.arcsec
+        )
+                    
+        # tile the input catalogue according to its repeating indices in idx_cat
+        cat_dupe = cat.iloc[idx_cat,:]
+        # some renaming
+        cat_dupe.rename(columns={'ID':'input_ID', 'RA':'input_RA', 'DEC':'input_DEC'}, 
+                        inplace=True)
+        
+        # select from the all obj catalogue according to the idx_obj order
+        all_obj_dupe = all_obj.iloc[idx_obj,:]
+        
+        # merge the two
+        matched = pd.concat(
+            [cat_dupe.reset_index(drop=True), all_obj_dupe.reset_index(drop=True)], 
+            axis=1)
+        Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
     def run_pipeline(self):
 
