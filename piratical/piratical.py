@@ -323,7 +323,8 @@ class piratical_pipeline:
         matched = matched.copy()
         # Make catalogue to save for user detailing each s2d file to be made
         filebase = self.matched["fileSetName"].astype(str).str.split("_").str[0]
-        matched["unique"] = (filebase.values + "_"
+        matched["unique"] = (self.matched["source_id"].astype(str).values + "_"
+                             + filebase.values + "_"
                              + self.matched["grating"].astype(str).values)
 
         matched.drop_duplicates(subset="unique", inplace=True)
