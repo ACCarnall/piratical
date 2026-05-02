@@ -66,15 +66,29 @@ class piratical_pipeline:
         self.match_radius = match_radius
 
         self.catalogue = Table.read(self.catalogue_name)
-        #self.cwd = os.getcwd()
 
-        # Change id column to ID if needed for later matching
+        lowercase_cols = self.catalogue.to_pandas().columns.str.lower()
+
+        key_cols = ["id", "ra", "dec"]
+        if not np.all([k in lowercase_cols for k in key_cols]):
+            raise ValueError("Input catalogue must have ID, RA, DEC columns")
+
+        # Change id col to ID for later matching, same for ra and dec
         if ("id" in self.catalogue.columns
             and not "ID" in self.catalogue.columns):
             self.catalogue.rename_column("id", "ID")
 
+        if ("ra" in self.catalogue.columns
+            and not "RA" in self.catalogue.columns):
+            self.catalogue.rename_column("ra", "RA")
+
+        if ("dec" in self.catalogue.columns
+            and not "DEC" in self.catalogue.columns):
+            self.catalogue.rename_column("dec", "DEC")
+
         if force_mast_update:
-            os.system("rm all_exposures.fits nirspec_msa_all_objects.fits")
+            os.system("rm all_exposures.fits "
+                      + "NIRSpec_all_observations_all_objects.fits")
 
         folders = ["msa_files", "uncal_files", "rate_files", "cal_files",
                    "s2d_files", "x1d_files", "plots"]
@@ -85,27 +99,7 @@ class piratical_pipeline:
 
         self.get_all_exposures()
         self.pull_msa_files()
-        self.aperature_match()
-
-        out_cat_name = (self.catalogue_name.replace(".fits", "")
-                                + "_nirspec_observations.fits")
-                                
-        matched = Table.read(out_cat_name).to_pandas()
-        matched["msa_file_met_id"] = matched["msa_file_met_id"].str.decode("utf-8")
-        matched["grating"] = matched["grating"].str.decode("utf-8")
-
-        if self.gratings != "all":
-            grating_mask = np.isin(matched["grating"], self.gratings)
-            matched = matched.groupby(grating_mask).get_group(True)
-
-        self.matched = matched
-
-        self.all_exp["msa_file_met_id"] = self.all_exp["msa_file_met_id"].str.decode("utf-8")
-        self.all_exp["fileSetName"] = self.all_exp["fileSetName"].str.decode("utf-8")
-
-        print("\nTable of NIRSpec observations for input catalogue has been"
-              + " saved to", out_cat_name, "To download and reduce the"
-              + " corresponding data,execute the run_pipeline() method.\n")
+        self.aperture_match()
 
     def get_all_exposures(self):
 
@@ -115,6 +109,11 @@ class piratical_pipeline:
             print("To pull new MAST obs delete this file and run again.\n")
 
             self.all_exp = Table.read("all_exposures.fits").to_pandas()
+
+            for col in self.all_exp.columns:
+                if self.all_exp[col].dtype == "object":
+                    self.all_exp[col] = self.all_exp[col].str.decode("utf-8")
+
             return
 
         print("\nQuerying MAST for all NIRSpec exposures...\n")
@@ -146,8 +145,6 @@ class piratical_pipeline:
         # Run query with mastquery
         res = jwst_mq.query_all_jwst(filters=filters, columns='*').to_pandas()
 
-        Table.from_pandas(res).write("all_uncal_files.fits", overwrite=True)
-
         # Drop files that have not yet been publicly released
         now = datetime.datetime.now(datetime.timezone.utc)
         mjd = Time(now, scale='utc').mjd
@@ -155,15 +152,8 @@ class piratical_pipeline:
 
         # Cut to a sensible number of columns, the whole table is huge
         res = res[["fileSetName", "msametfl", "msametid", "grating", "title",
-                   "proposal_pi", "filter-pupil", "asntable"]]
-
-        # Swap out any msametfl not ending with 01_msa.fits (identical)
-        res["orig_msametfl"] = res["msametfl"]
-
-        for i in range(len(res)):
-            if not res["msametfl"].iloc[i].endswith("01_msa.fits"):
-                res["msametfl"].iloc[i] = (res["msametfl"].iloc[i][:-11]
-                                           + "01_msa.fits")
+                   "proposal_pi", "filter-pupil", "asntable", "exptime"]]
+        res.reset_index(drop=True, inplace=True)
 
         # Create joined column of msametfl + msa meta id for later merge
         res["msa_file_met_id"] = (res["msametfl"] + "_"
@@ -177,16 +167,21 @@ class piratical_pipeline:
 
         self.all_exp = res
 
+        for col in self.all_exp.columns:
+            if self.all_exp[col].dtype == "object":
+                self.all_exp[col] = self.all_exp[col].str.decode("utf-8")
+
     def pull_msa_files(self):
 
         if os.path.exists("NIRSpec_all_observations_all_objects.fits"):
-            print("\nNIRSpec_all_observations_all_objects.fits exists, skipping MSA download.")
-            print("To re-process MSA files delete this file and run again.\n")
+            print("\nNIRSpec_all_observations_all_objects.fits exists, "
+                  + "skipping MSA download. To re-process MSA files set "
+                  + "force_mast_update=True.\n")
             return
 
         # Get list of unique msa metafiles
         msa_files = self.all_exp["msametfl"]
-        msa_files = msa_files.drop_duplicates().str.decode('utf-8').values
+        msa_files = msa_files.drop_duplicates().values
 
         print("\nDownloading MSA files from MAST...\n")
 
@@ -203,7 +198,7 @@ class piratical_pipeline:
                     + " https://mast.stsci.edu/api/v0.1/Download/file"
                     + "?uri=mast:JWST/product/" + msa_files[i])
 
-        msa_files = glob.glob("msa_files/jw*")
+        msa_files = ["msa_files/" + file for file in msa_files]
 
         print("\nProcessing MSA files...\n")
 
@@ -215,7 +210,7 @@ class piratical_pipeline:
             # This next bit is maybe unnecessarily complicated?
             # could maybe just pull the info from the shutter table
             # ignoring the object table? Object coords are only in
-            # Object table though? Shutter coords in shutter table?
+            # Object table though? hutter coords in shutter table?
 
             # Read in the objects table
             file = Table.read(msa_files[i], hdu=3)
@@ -229,7 +224,7 @@ class piratical_pipeline:
 
             # Create unique id for each source in each msa config
             source_id_meta_id = (shut_file["source_id"].astype(str) + "_"
-                                + shut_file["msa_metadata_id"].astype(str))
+                                 + shut_file["msa_metadata_id"].astype(str))
 
             shut_file["source_id_meta_id"] = source_id_meta_id
 
@@ -238,85 +233,127 @@ class piratical_pipeline:
             unique_shut_file = shut_file.drop_duplicates(subset=col_list)
 
             unique_shut_file = unique_shut_file[["source_id",
-                                                "msa_metadata_id"]]
+                                                 "msa_metadata_id"]]
 
             # Match object and shutter tables to find which objects
             # are observed in which msa config
-            matched_table = pd.merge(file, shut_file, left_on="source_id", 
-                                    right_on="source_id", how="inner")
+            matched_table = pd.merge(file, shut_file, left_on="source_id",
+                                     right_on="source_id", how="inner")
 
             # rename and cut down columns
             matched_table = matched_table[["source_id", "program", "ra", "dec",
-                                        "msa_metadata_id", "msa_file"]]
+                                           "msa_metadata_id", "msa_file"]]
             matched_tables.append(matched_table)
-                
+
         # concatenate all tables
         msametfl_table = pd.concat(matched_tables)
 
         # Unique ID for each source + msa config to merge with exp table
         msa_file_met_id = (msametfl_table["msa_file"].astype(str) + "_"
-                        + msametfl_table["msa_metadata_id"].astype(str))
+                           + msametfl_table["msa_metadata_id"].astype(str))
 
         msametfl_table["msa_file_met_id"] = msa_file_met_id
 
         # Merge table of objects+meta ids with table of exposures
         all_exp = Table.read("all_exposures.fits").to_pandas()
         all_exp["msa_file_met_id"] = all_exp["msa_file_met_id"].astype("str")
-        final = pd.merge(msametfl_table, all_exp, left_on="msa_file_met_id", 
-                        right_on="msa_file_met_id", how="inner")
-        Table.from_pandas(final).write("all_objects_all_exposures.fits", 
-                                    overwrite=True)
+        final = pd.merge(msametfl_table, all_exp, left_on="msa_file_met_id",
+                         right_on="msa_file_met_id", how="inner")
 
-        # Cut merged table to unique obs+grating combos for each object
         final["unique"] = (final["source_id"].astype(str) + "_"
-                        + final["msametfl"].astype(str) + "_"
-                        + final["grating"].astype(str))
+                        + final["msa_file_met_id"].astype(str))
 
         final.drop_duplicates(subset="unique", inplace=True)
 
         # Cut back to key columns and save to file
         final = final[["source_id", "program", "ra", "dec", "msa_metadata_id",
-                    "msa_file", "fileSetName", "grating", "title",
-                    "proposal_pi", "filter-pupil", "msa_file_met_id",
-                    "orig_msametfl", "asntable"]]
+                       "msa_file", "fileSetName", "grating", "title",
+                       "proposal_pi", "filter-pupil", "msa_file_met_id",
+                       "msametfl", "asntable"]]
 
         tosave = Table.from_pandas(final)
         tosave.write("NIRSpec_all_observations_all_objects.fits",
-                    overwrite=True)
+                     overwrite=True)
 
         self.all_obs = final
 
-    def aperature_match(self):
-        out_cat_name = (self.catalogue_name.replace(".fits", "")
-                                + "_nirspec_observations.fits")
+    def aperture_match(self):
 
         # Match with exposure table to find exposures object is in
-        cat = Table.read(self.catalogue_name).to_pandas()
-        all_obj = Table.read('NIRSpec_all_observations_all_objects.fits').to_pandas()
-        pos_cat = SkyCoord(
-            ra=np.array(cat['RA'])*u.degree, dec=np.array(cat['DEC'])*u.degree
-        )
-        pos_all_obj = SkyCoord(
-            ra=np.array(all_obj['ra'])*u.degree, dec=np.array(all_obj['dec'])*u.degree
-        )
-        idx_cat, idx_obj, d2d, d3d = pos_all_obj.search_around_sky(
-            pos_cat, self.match_radius*u.arcsec
-        )
-                    
+        cat = self.catalogue
+        cat.rename_column("ID", "ID_1")
+        cat.rename_column("RA", "RA_1")
+        cat.rename_column("DEC", "DEC_1")
+        cat = cat.to_pandas()
+
+        all_obj = Table.read('NIRSpec_all_observations_all_objects.fits')
+        all_obj.rename_column("ra", "RA_2")
+        all_obj.rename_column("dec", "DEC_2")
+        all_obj = all_obj.to_pandas()
+
+        pos_cat = SkyCoord(ra=np.array(cat['RA_1'])*u.degree,
+                           dec=np.array(cat['DEC_1'])*u.degree)
+
+        pos_all_obj = SkyCoord(ra=np.array(all_obj['RA_2'])*u.degree,
+                               dec=np.array(all_obj['DEC_2'])*u.degree)
+
+        search = pos_all_obj.search_around_sky(pos_cat,
+                                               self.match_radius*u.arcsec)
+        idx_cat, idx_obj, d2d, d3d = search
+
         # tile the input catalogue according to its repeating indices in idx_cat
-        cat_dupe = cat.iloc[idx_cat,:]
-        # some renaming
-        cat_dupe.rename(columns={'ID':'input_ID', 'RA':'input_RA', 'DEC':'input_DEC'}, 
-                        inplace=True)
-        
+        cat_dupe = cat.iloc[idx_cat, :].copy()
+
         # select from the all obj catalogue according to the idx_obj order
         all_obj_dupe = all_obj.iloc[idx_obj,:]
-        
+
         # merge the two
-        matched = pd.concat(
-            [cat_dupe.reset_index(drop=True), all_obj_dupe.reset_index(drop=True)], 
-            axis=1)
+        matched = pd.concat([cat_dupe.reset_index(drop=True),
+                             all_obj_dupe.reset_index(drop=True)], axis=1)
+
+        if self.gratings != "all":
+            grating_mask = np.isin(matched["grating"], self.gratings)
+            matched = matched.groupby(grating_mask).get_group(True)
+
+        self.matched = matched
+        for col in self.matched.columns:
+            if self.matched[col].dtype == "object":
+                self.matched[col] = self.matched[col].str.decode("utf-8")
+
+        matched = matched.copy()
+        # Make catalogue to save for user detailing each s2d file to be made
+        filebase = self.matched["fileSetName"].astype(str).str.split("_").str[0]
+        matched["unique"] = (filebase.values + "_"
+                             + self.matched["grating"].astype(str).values)
+
+        matched.drop_duplicates(subset="unique", inplace=True)
+
+        out_cat_name = (self.catalogue_name.replace(".fits", "")
+                        + "_nirspec_observations.fits")
+
+        # Calculate exposure times for each observation
+        exptimes = np.zeros(len(matched))
+        for i in range(len(matched)):
+            filebase = matched["fileSetName"].str.split("_").str[0].values[i]
+            grating = matched["grating"].values[i]
+
+            m1 = (self.all_exp["fileSetName"].str.split("_").str[0] == filebase)
+            m2 = (self.all_exp["grating"] == grating)
+
+            exp = self.all_exp[m1 & m2].drop_duplicates(subset="fileSetName")
+            exptime = exp["exptime"].sum()
+            exptimes[i] = exptime
+
+        matched["exptime"] = exptimes
+        matched["filebase"] = matched["fileSetName"].str.split("_").str[0]
+        cols_to_remove = ["msametfl", "msa_file_met_id", "asntable", "unique",
+                          "msa_metadata_id", "msa_file", "fileSetName"]
+        matched.drop(columns=cols_to_remove, inplace=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
+
+        print("\nTable of NIRSpec observations for input catalogue has been"
+              + " saved to", out_cat_name, "To download and reduce the"
+              + " corresponding data,execute the run_pipeline() method.\n")
 
     def run_pipeline(self):
 
@@ -342,11 +379,11 @@ class piratical_pipeline:
             self.uncal_files.append(fileset.values[i].strip()
                                     + "_nrs2_uncal.fits")
 
-        self.req_msa_files = self.all_exp[mask]["orig_msametfl"]
-        self.req_msa_files = self.req_msa_files.str.decode("utf-8").values
+        self.req_msa_files = self.all_exp[mask]["msametfl"]
+        self.req_msa_files = self.req_msa_files.values
 
         self.req_l2_asn_files = self.all_exp[mask]["asntable"]
-        self.req_l2_asn_files = self.req_l2_asn_files.str.decode("utf-8").values
+        self.req_l2_asn_files = self.req_l2_asn_files.values
 
         # Drop duplicates
         self.uncal_files = list(dict.fromkeys(self.uncal_files))
@@ -386,11 +423,9 @@ class piratical_pipeline:
 
         msa_files = self.req_msa_files
 
-        # msa files not ending with 01_msa.fits are identical to those that do
-        # so just copy the 01_msa.fits files and rename them for the pipeline
         for i in range(len(msa_files)):
-            os.system("cp msa_files/" + msa_files[i][:-11] + "01_msa.fits"
-                        + " uncal_files/" + msa_files[i])
+            os.system("cp msa_files/" + msa_files[i]  + " uncal_files/"
+                      + msa_files[i])
 
         if self.skip_l1_pipeline:
             return
@@ -457,9 +492,9 @@ class piratical_pipeline:
             msam[2] = fits.BinTableHDU.from_columns(newcol + msam[2].columns,
                                                     name="SHUTTER_INFO")
 
-            unique = (self.matched["source_id"].astype(str)+ "_"
-                      + self.matched["msa_metadata_id"].astype(str) + "_"
-                      + self.matched["orig_msametfl"].str.decode("utf-8"))
+            unique = (self.matched["source_id"].astype(str).values + "_"
+                      + self.matched["msa_metadata_id"].astype(str).values + "_"
+                      + self.matched["msametfl"].values)
             self.matched["id_msam_msafile"] = unique
 
             mask = np.isin(msam[2].data["id_msam_msafile"],
@@ -493,15 +528,12 @@ class piratical_pipeline:
         # Load up list of level 2b products
         cal_files = glob.glob("cal_files/*_cal.fits")
 
-        # Find unique datasets to run level 3 pipeline on
-        sep = pd.Series(cal_files).str.split("_")
-
-        cal_files_base = sep.str[0] + "_" + sep.str[1] + "_" + sep.str[2]
-        unique = cal_files_base.drop_duplicates().values
-
         # L2 pipeline refuses to reduce if no slits open on detector
         # L3 pipeline refuses to run unless nrs1 and nrs2 files exist
         # So make dummy files, add to asn file, delete after L3 pipe
+        sep = pd.Series(cal_files).str.split("_")
+        cal_files_base = sep.str[0] + "_" + sep.str[1] + "_" + sep.str[2]
+        unique = cal_files_base.drop_duplicates().values
         cal_files_no_dummy = np.copy(np.array(cal_files))
 
         for i in range(len(unique)):
@@ -519,13 +551,27 @@ class piratical_pipeline:
                     os.system("cp " + file + " " + mirror_file[:-5]
                               + "_dummy.fits")
 
-        # Find unique datasets to run level 3 pipeline on (re-do with dummies)
+        # Find unique datasets to run level 3 pipeline on
         sep = pd.Series(cal_files).str.split("_")
 
-        cal_files_base = sep.str[0] + "_" + sep.str[1] + "_" + sep.str[2]
+        cal_files_base = sep.str[0] + "_" + sep.str[1]
+
+        self.all_exp.index = self.all_exp["fileSetName"].values
+
+        for i in range(len(cal_files_base)):
+            base = cal_files[i].split("/")[1]
+            base = (base.split("_")[0] + "_" + base.split("_")[1] + "_"
+                    + base.split("_")[2])
+
+            grating = self.all_exp.loc[base, "grating"].values[0]
+
+            cal_files_base[i] += "_" + grating
+
         unique = cal_files_base.drop_duplicates().values
 
         # Make level 3 association files
+        os.system("rm cal_files/*_spec3_asn.json")
+
         for i in range(len(unique)):
             mask = np.isin(cal_files_base, unique[i])
 
@@ -558,23 +604,23 @@ class piratical_pipeline:
             spec3 = Spec3Pipeline()
             spec3.save_results = True
             spec3.output_dir = "s2d_files"
-            result = spec3.run(asc)
-
+            spec3.run(asc)
 
         for i in range(len(self.matched)):
 
-            split = self.matched["fileSetName"].str.decode("utf-8").str.split("_")
-            filebase = (split.str[0] + "_" + split.str[1]).values
+            filebase = self.matched["fileSetName"].values[i].split("_")[0]
 
-            prod = glob.glob("s2d_files/" + filebase[i] + "*"
-                             + self.matched["source_id"].iloc[i].astype(str)
-                             + "_s2d.fits")
+            f = glob.glob("s2d_files/" + filebase + "_"
+                          + self.matched["grating"].iloc[i] + "*"
+                          + self.matched["source_id"].iloc[i].astype(str)
+                          + "_s2d.fits")
 
-            os.system("mv " + prod[0] + " s2d_files/"
-                      + self.matched["ID"].iloc[i].astype(str) + "_"
-                      + filebase[i] + "_"
-                      + self.matched["grating"].iloc[i]
-                      + "_s2d.fits")
+            if len(f) == 1:
+                os.system("mv " + f[0] + " s2d_files/"
+                        + self.matched["ID_1"].iloc[i].astype(str) + "_"
+                        + self.matched["grating"].iloc[i] + "_"
+                        + filebase
+                        + "_s2d.fits")
 
         os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                    + " s2d_files/*cal.fits")
@@ -683,7 +729,7 @@ class piratical_pipeline:
         # This is where you specify the y centroid for the 1D extraction
         #y_start = spec2d.shape[0]/2
         if y_centroid is None:
-            y_start = np.nanargmax(profile[3:-3]) + 3
+            y_start = np.nanargmax(profile[5:-5]) + 5
         else:
             y_start = y_centroid
         """
@@ -695,11 +741,11 @@ class piratical_pipeline:
         shut = shut.groupby(shut["msa_metadata_id"] == msametid).get_group(True)
         print(shut["primary_source"].values)
         filebase = s2d_file.split("_")[2] + "_" + s2d_file.split("_")[3]
-        mask = self.matched["fileSetName"].str.decode("utf-8").str.contains(filebase)
+        mask = self.matched["fileSetName"].str.contains(filebase)
         mask2 = shut["source_id"] == self.matched["source_id"][mask].values[0]
         source_shut = shut.groupby(mask2).get_group(True)
         if len(source_shut) > 1:
-            primary_mask = (source_shut["primary_source"].str.decode("utf-8") == "Y")
+            primary_mask = (source_shut["primary_source"] == "Y")
             source_shut = source_shut.groupby(primary_mask).get_group(True)
 
         obj_shut_col = source_shut["shutter_column"].values[0]
@@ -754,12 +800,6 @@ class piratical_pipeline:
 
         for s2d_file in s2d_file_list:
 
-            # check if already done
-            if os.path.isfile("x1d_files/" + s2d_file.split('/')[-1][:-8]
-                              + "x1d.txt"):
-                continue
-
-            # Do 1D extraction
             self.extract_1d(s2d_file)
             self.make_plot(s2d_file)
 
@@ -780,21 +820,21 @@ class piratical_pipeline:
         gs = mpl.gridspec.GridSpec(3, 7, hspace=0.1, wspace=0.1)
 
         # profile plot in bottom right
-        profile = profile.astype('float64')
+        profile = self.profile.astype('float64')
         profile[np.isnan(profile)] = 0
         ax_profile = plt.subplot(gs[-1,6])
         ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
                             orientation='horizontal')
-        ax_profile.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
+        ax_profile.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
                             label="actual extraction centroid")
         ax_profile.set_yticklabels([])
 
-        # Save off 1D spectrum file
-        spec1d = spec1d[np.invert(np.isnan(spec1d[:, 1])), :]
-
         # Plot 1D spectrum
+        spec1d = self.spec1d
+
         ax = plt.subplot(gs[:-1,:6])
-        ax.plot(spec1d[:, 0], spec1d[:, 1]*10**19, color="dodgerblue")
+        ax.plot(self.spec1d[:, 0], self.spec1d[:, 1]*10**19,
+                color="dodgerblue")
         ax.axhline(0, color='gray', ls='--', zorder=-1)
         ax.fill_between(spec1d[:, 0], 0, spec1d[:, 2]*10**19,
                         color='lightgray', zorder=-2)
@@ -832,7 +872,7 @@ class piratical_pipeline:
         ax2.set_xlabel("Wavelength / \AA")
         ax2.set_xlim(ax.get_xlim())
 
-        ax2.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
+        ax2.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
                     label="actual extraction centroid")
 
         ax2.set_facecolor('lightgray')
