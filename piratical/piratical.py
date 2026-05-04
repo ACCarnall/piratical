@@ -24,6 +24,8 @@ from jwst.pipeline import Detector1Pipeline
 from jwst.pipeline import Spec2Pipeline
 from jwst.pipeline import Spec3Pipeline
 
+from .make_cutouts import cutout
+
 
 class piratical_pipeline:
     """
@@ -57,14 +59,16 @@ class piratical_pipeline:
     """
 
     def __init__(self, catalogue_name, force_mast_update=False,
-                 skip_l1_pipeline=False, gratings="all", match_radius=0.2):
+                 skip_l1_pipeline=False, gratings="all", match_radius=0.2,
+                 make_cutouts=False, cutout_bg_path=None):
 
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.catalogue_name = catalogue_name
         self.gratings = gratings
         self.match_radius = match_radius
-
+        self.make_cutouts = make_cutouts
+        self.cutout_bg_path = cutout_bg_path
         self.catalogue = Table.read(self.catalogue_name)
 
         lowercase_cols = self.catalogue.to_pandas().columns.str.lower()
@@ -362,6 +366,27 @@ class piratical_pipeline:
         matched.drop(columns=cols_to_remove, inplace=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
+        # Code to make cutouts showing slit locations
+        if self.make_cutouts:
+            object_list = np.unique(matched["ID_1"].values)
+
+            if self.cutout_bg_path is None:
+                raise ValueError("Must provide cutout_bg_path if "
+                                 + "make_cutouts=True")
+
+            if not os.path.exists("cutouts"):
+                os.mkdir("cutouts")
+
+            for ID in object_list:
+                id_mask = (self.matched["ID_1"] == ID)
+                obj_matched = self.matched.groupby(id_mask).get_group(True)
+
+                msa_paths = obj_matched["msa_file"].tolist()
+                msa_paths = ["msa_files/" + path for path in msa_paths]
+                msa_metadata_ids = obj_matched["msa_metadata_id"].tolist()
+                cutout(ID, self.catalogue, self.cutout_bg_path, msa_paths,
+                       msa_metadata_ids)
+
         print("\nPiratical: Table of NIRSpec observations for input catalogue "
               + "has been saved to", out_cat_name, "To download and reduce "
               + "the corresponding data, execute the run_pipeline() method.\n")
@@ -450,7 +475,7 @@ class piratical_pipeline:
             if os.path.exists("rate_files/" + file[:-10] + "rate.fits"):
                 continue
 
-            print(file)
+            print(i+1, "of", len(self.uncal_files), file)
 
             pipe = Detector1Pipeline()
 
