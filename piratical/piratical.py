@@ -312,7 +312,7 @@ class piratical_pipeline:
                              all_obj_dupe.reset_index(drop=True)], axis=1)
 
         if self.gratings != "all":
-            grating_mask = np.isin(matched["grating"], self.gratings)
+            grating_mask = np.isin(matched["grating"].astype('str'), self.gratings)
             matched = matched.groupby(grating_mask).get_group(True)
 
         self.matched = matched
