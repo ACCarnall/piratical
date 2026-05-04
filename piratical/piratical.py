@@ -75,15 +75,15 @@ class piratical_pipeline:
 
         # Change id col to ID for later matching, same for ra and dec
         if ("id" in self.catalogue.columns
-            and not "ID" in self.catalogue.columns):
+            and "ID" not in self.catalogue.columns):
             self.catalogue.rename_column("id", "ID")
 
         if ("ra" in self.catalogue.columns
-            and not "RA" in self.catalogue.columns):
+            and "RA" not in self.catalogue.columns):
             self.catalogue.rename_column("ra", "RA")
 
         if ("dec" in self.catalogue.columns
-            and not "DEC" in self.catalogue.columns):
+            and "DEC" not in self.catalogue.columns):
             self.catalogue.rename_column("dec", "DEC")
 
         if force_mast_update:
@@ -105,8 +105,8 @@ class piratical_pipeline:
 
         # Don't remake the nirspec exposures catalogue if it exists
         if os.path.exists("all_exposures.fits"):
-            print("\nall_exposures.fits exists, skipping MAST query.")
-            print("To pull new MAST obs delete this file and run again.\n")
+            print("\nPiratical: all_exposures.fits exists, skipping MAST "
+                  + "query. To pull new MAST obs set force_mast_update=True.")
 
             self.all_exp = Table.read("all_exposures.fits").to_pandas()
 
@@ -116,7 +116,7 @@ class piratical_pipeline:
 
             return
 
-        print("\nQuerying MAST for all NIRSpec exposures...\n")
+        print("\nQuerying MAST for all NIRSpec exposures...")
 
         # Controls what's printed to terminal whilst the query is running
         fmt_str = "%(module)s.%(funcName)s : %(levelname)s : %(message)s"
@@ -174,9 +174,9 @@ class piratical_pipeline:
     def pull_msa_files(self):
 
         if os.path.exists("NIRSpec_all_observations_all_objects.fits"):
-            print("\nNIRSpec_all_observations_all_objects.fits exists, "
-                  + "skipping MSA download. To re-process MSA files set "
-                  + "force_mast_update=True.\n")
+            print("\nPiratical: NIRSpec_all_observations_all_objects.fits "
+                  + "exists, skipping MSA download. To re-process MSA files "
+                  + "set force_mast_update=True.")
             return
 
         # Get list of unique msa metafiles
@@ -194,9 +194,9 @@ class piratical_pipeline:
             print("Downloading metafile", i + 1, "of", len(msa_files))
 
             os.system("curl -H --globoff --location-trusted -f --progress-bar "
-                    + "--output ./msa_files/" + msa_files[i]
-                    + " https://mast.stsci.edu/api/v0.1/Download/file"
-                    + "?uri=mast:JWST/product/" + msa_files[i])
+                      + "--output ./msa_files/" + msa_files[i]
+                      + " https://mast.stsci.edu/api/v0.1/Download/file"
+                      + "?uri=mast:JWST/product/" + msa_files[i])
 
         msa_files = ["msa_files/" + file for file in msa_files]
 
@@ -261,7 +261,7 @@ class piratical_pipeline:
                          right_on="msa_file_met_id", how="inner")
 
         final["unique"] = (final["source_id"].astype(str) + "_"
-                        + final["msa_file_met_id"].astype(str))
+                           + final["msa_file_met_id"].astype(str))
 
         final.drop_duplicates(subset="unique", inplace=True)
 
@@ -301,11 +301,11 @@ class piratical_pipeline:
                                                self.match_radius*u.arcsec)
         idx_cat, idx_obj, d2d, d3d = search
 
-        # tile the input catalogue according to its repeating indices in idx_cat
+        # tile input catalogue according to its repeating indices in idx_cat
         cat_dupe = cat.iloc[idx_cat, :].copy()
 
         # select from the all obj catalogue according to the idx_obj order
-        all_obj_dupe = all_obj.iloc[idx_obj,:]
+        all_obj_dupe = all_obj.iloc[idx_obj, :]
 
         # merge the two
         matched = pd.concat([cat_dupe.reset_index(drop=True),
@@ -319,7 +319,16 @@ class piratical_pipeline:
         for col in self.matched.columns:
             if self.matched[col].dtype == "object":
                 self.matched[col] = self.matched[col].str.decode("utf-8")
+        """
+        test = self.matched.groupby(self.matched["ID_1"] == 63107).get_group(True)
+        print(test[["ID_1", "msa_metadata_id", "fileSetName", "grating"]])
+        print(test.columns)
 
+        test = self.matched.groupby(self.matched["ID_1"] == 111711).get_group(True)
+        print(test[["ID_1", "msa_metadata_id", "fileSetName", "grating"]])
+        print(test.columns)
+        input()
+        """
         matched = matched.copy()
         # Make catalogue to save for user detailing each s2d file to be made
         filebase = self.matched["fileSetName"].astype(str).str.split("_").str[0]
@@ -332,7 +341,7 @@ class piratical_pipeline:
         out_cat_name = (self.catalogue_name.replace(".fits", "")
                         + "_nirspec_observations.fits")
 
-        # Calculate exposure times for each observation
+        # Calculate exptimes for each observation, probably needs more testing
         exptimes = np.zeros(len(matched))
         for i in range(len(matched)):
             filebase = matched["fileSetName"].str.split("_").str[0].values[i]
@@ -342,6 +351,7 @@ class piratical_pipeline:
             m2 = (self.all_exp["grating"] == grating)
 
             exp = self.all_exp[m1 & m2].drop_duplicates(subset="fileSetName")
+
             exptime = exp["exptime"].sum()
             exptimes[i] = exptime
 
@@ -352,9 +362,9 @@ class piratical_pipeline:
         matched.drop(columns=cols_to_remove, inplace=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
-        print("\nTable of NIRSpec observations for input catalogue has been"
-              + " saved to", out_cat_name, "To download and reduce the"
-              + " corresponding data,execute the run_pipeline() method.\n")
+        print("\nPiratical: Table of NIRSpec observations for input catalogue "
+              + "has been saved to", out_cat_name, "To download and reduce "
+              + "the corresponding data, execute the run_pipeline() method.\n")
 
     def run_pipeline(self):
 
@@ -388,6 +398,8 @@ class piratical_pipeline:
 
         # Drop duplicates
         self.uncal_files = list(dict.fromkeys(self.uncal_files))
+        self.req_msa_files = list(dict.fromkeys(self.req_msa_files))
+        self.req_l2_asn_files = list(dict.fromkeys(self.req_l2_asn_files))
 
         # Download uncal files for each exposure
         for i in range(len(self.uncal_files)):
@@ -410,7 +422,7 @@ class piratical_pipeline:
                                   + "rate.fits"):
                     continue
 
-                print("Downloading rate file", i + 1,"of",
+                print("Downloading rate file", i + 1, "of",
                       len(self.uncal_files))
 
                 os.system("curl -H --globoff --location-trusted -f "
@@ -425,7 +437,7 @@ class piratical_pipeline:
         msa_files = self.req_msa_files
 
         for i in range(len(msa_files)):
-            os.system("cp msa_files/" + msa_files[i]  + " uncal_files/"
+            os.system("cp msa_files/" + msa_files[i] + " uncal_files/"
                       + msa_files[i])
 
         if self.skip_l1_pipeline:
@@ -494,8 +506,8 @@ class piratical_pipeline:
                                                     name="SHUTTER_INFO")
 
             unique = (self.matched["source_id"].astype(str).values + "_"
-                      + self.matched["msa_metadata_id"].astype(str).values + "_"
-                      + self.matched["msametfl"].values)
+                      + self.matched["msa_metadata_id"].astype(str).values
+                      + "_" + self.matched["msametfl"].values)
             self.matched["id_msam_msafile"] = unique
 
             mask = np.isin(msam[2].data["id_msam_msafile"],
@@ -505,6 +517,17 @@ class piratical_pipeline:
             mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
             msam[2].data = msam[2].data[mask2]
 
+            # Some slits have no primary source assigned in the MSA metadata
+            # This bit assigns the shutter containing the source from the
+            # input catalogue as primary - controls how output files get named
+            for slit_id in slit_ids:
+                s_mask = (msam[2].data["slitlet_id"] == slit_id)
+                if np.all(msam[2].data["primary_source"][s_mask] == "N"):
+                    p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
+                                     self.matched["id_msam_msafile"].values)
+                    msam[2].data["primary_source"][s_mask] = np.where(p_mask,
+                                                                      "Y", "N")
+
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
         print("\nRunning level 2 pipeline...\n")
@@ -513,16 +536,18 @@ class piratical_pipeline:
         asc2_list = glob.glob("rate_files/*_spec2_*_asn.json")
 
         # Run level 2 pipeline
-        for asc in asc2_list:
-            print(asc)
-            spec2 = Spec2Pipeline()
-            spec2.save_results = True
-            spec2.output_dir = "cal_files"
+        for i in range(len(asc2_list)):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                print(i+1, "of", len(asc2_list), asc2_list[i].split("/")[1])
+                spec2 = Spec2Pipeline()
+                spec2.save_results = True
+                spec2.output_dir = "cal_files"
 
-            try:
-                result = spec2.run(asc)
-            except jwst.assign_wcs.util.NoDataOnDetectorError:
-                pass
+                try:
+                    result = spec2.run(asc2_list[i])
+                except jwst.assign_wcs.util.NoDataOnDetectorError:
+                    pass
 
     def run_l3_pipeline(self):
 
@@ -542,10 +567,12 @@ class piratical_pipeline:
 
             for file in cal_files_no_dummy[mask]:
                 if file.endswith("nrs1_cal.fits"):
-                    mirror_file = file.replace("nrs1_cal.fits", "nrs2_cal.fits")
+                    mirror_file = file.replace("nrs1_cal.fits",
+                                               "nrs2_cal.fits")
 
                 elif file.endswith("nrs2_cal.fits"):
-                    mirror_file = file.replace("nrs2_cal.fits", "nrs1_cal.fits")
+                    mirror_file = file.replace("nrs2_cal.fits",
+                                               "nrs1_cal.fits")
 
                 if not np.max(np.isin(cal_files_no_dummy[mask], mirror_file)):
                     cal_files.append(mirror_file[:-5] + "_dummy.fits")
@@ -600,31 +627,33 @@ class piratical_pipeline:
         asc3_list = glob.glob("cal_files/*_spec3_asn.json")
 
         # Run level 3 pipeline
-        for asc in asc3_list:
-            print(asc)
-            spec3 = Spec3Pipeline()
-            spec3.save_results = True
-            spec3.output_dir = "s2d_files"
-            spec3.run(asc)
+        for i in range(len(asc3_list)):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                print(i+1, "of", len(asc3_list), asc3_list[i].split("/")[1])
+                spec3 = Spec3Pipeline()
+                spec3.save_results = True
+                spec3.output_dir = "s2d_files"
+                spec3.run(asc3_list[i])
 
-        for i in range(len(self.matched)):
+            # Rename output s2d files and delete junk outputs
+            for i in range(len(self.matched)):
 
-            filebase = self.matched["fileSetName"].values[i].split("_")[0]
+                filebase = self.matched["fileSetName"].values[i].split("_")[0]
 
-            f = glob.glob("s2d_files/" + filebase + "_"
-                          + self.matched["grating"].iloc[i] + "*"
-                          + self.matched["source_id"].iloc[i].astype(str)
-                          + "_s2d.fits")
+                f = glob.glob("s2d_files/" + filebase + "_"
+                              + self.matched["grating"].iloc[i] + "*"
+                              + self.matched["source_id"].iloc[i].astype(str)
+                              + "_s2d.fits")
 
-            if len(f) == 1:
-                os.system("mv " + f[0] + " s2d_files/"
-                        + self.matched["ID_1"].iloc[i].astype(str) + "_"
-                        + self.matched["grating"].iloc[i] + "_"
-                        + filebase
-                        + "_s2d.fits")
+                if len(f) == 1:
+                    os.system("mv " + f[0] + " s2d_files/"
+                              + self.matched["ID_1"].iloc[i].astype(str) + "_"
+                              + self.matched["grating"].iloc[i] + "_"
+                              + filebase + "_s2d.fits")
 
-        os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
-                   + " s2d_files/*cal.fits")
+            os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
+                      + " s2d_files/*cal.fits")
 
         os.system("rm cal_files/*_dummy.fits")
 
@@ -656,10 +685,10 @@ class piratical_pipeline:
                            half_width_pix,  weights_collapsed):
 
         # the range in spec2d we want to keep, all other weights set to 0
-        clip_range_pix = [int(np.round(full_result['x'][1]
-                                       - 3*full_result['x'][2])),
-                          int(np.round(full_result['x'][1]
-                                       + 3*full_result['x'][2]))]
+        clip = [int(np.round(full_result['x'][1]
+                             - 3*full_result['x'][2])),
+                int(np.round(full_result['x'][1]
+                             + 3*full_result['x'][2]))]
 
         weights = np.zeros(spec2d.shape)
         with warnings.catch_warnings():
@@ -667,29 +696,30 @@ class piratical_pipeline:
             for i in range(spec2d.shape[1]):
                 left = np.max([i-half_width_pix, 0])
                 right = np.min([spec2d.shape[1], i+half_width_pix+1])
-                if np.isnan(spec2d[:,left:right]).all():
-                    weights[:,i] = 0
+                if np.isnan(spec2d[:, left:right]).all():
+                    weights[:, i] = 0
                 else:
-                    # check if the SNR is too low for this slice
-                    SNR = (np.nansum(spec2d[clip_range_pix[0]:clip_range_pix[1]+1,i])/
-                           np.sqrt(np.nansum(spec2d_err[clip_range_pix[0]:clip_range_pix[1]+1,i]**2)))
+                    # check if the snr is too low for this slice
+                    snr = np.nansum(spec2d[clip[0]:clip[1]+1, i])
+                    err_slice = spec2d_err[clip[0]:clip[1]+1, i]**2
+                    snr /= np.sqrt(np.nansum(err_slice))
 
-                    if SNR < 5 or np.isnan(SNR):
+                    if snr < 5 or np.isnan(snr):
                         # set weights with the collapsed weights
-                        weights[:,i] = weights_collapsed
+                        weights[:, i] = weights_collapsed
                     else:
-                        profile = 10**20*np.nanmedian(spec2d[:,left:right],
+                        profile = 10**20*np.nanmedian(spec2d[:, left:right],
                                                       axis=1)
                         profile[profile < 0] = 0.
                         profile[np.isnan(list(profile))] = 0.
                         # remove outside source range
-                        profile[:clip_range_pix[0]] = 0.
-                        profile[clip_range_pix[1]+1:] = 0.
+                        profile[:clip[0]] = 0.
+                        profile[clip[1]+1:] = 0.
                         if np.sum(profile) == 0:
-                            weights[:,i] = weights_collapsed
+                            weights[:, i] = weights_collapsed
                         else:
                             profile /= np.sum(profile)
-                            weights[:,i] = profile
+                            weights[:, i] = profile
 
         # Do optimal extraction
         extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
@@ -728,11 +758,11 @@ class piratical_pipeline:
         profile[profile < 0] = 0.
 
         # This is where you specify the y centroid for the 1D extraction
-        #y_start = spec2d.shape[0]/2
         if y_centroid is None:
             y_start = np.nanargmax(profile[5:-5]) + 5
         else:
             y_start = y_centroid
+
         """
         # Attempt to figure out y centroids from msa metafile
         msametfl = reduced.meta.instrument.msa_metadata_file
@@ -761,7 +791,8 @@ class piratical_pipeline:
 
         #          + source_shut["estimated_source_in_shutter_y"].values[0]
         print(n_shut, source_shut["estimated_source_in_shutter_y"].values[0])
-        y_start = spec2d.shape[0] - 2 - (n_shut*shutter_height_pix + 0.7 + source_shut["estimated_source_in_shutter_y"].values[0]*4.6)
+        y_start = (spec2d.shape[0] - 2 - (n_shut*shutter_height_pix + 0.7
+                   + source_shut["estimated_source_in_shutter_y"].values[0]*4.6)
         print("Initial guess for y centroid:", y_start)
         input()
         """
@@ -780,21 +811,23 @@ class piratical_pipeline:
         spec1d_mask = np.invert(np.isnan(spec1d[:, 1]))
         spec1d = spec1d[spec1d_mask, :]
 
+        """
         # Simplest 1D extraction from Adam's old code
-        #weights = np.expand_dims(y_mod/np.sum(y_mod), axis=1)
-        #extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
-        #extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
-        #extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
-        #mask = (extr != 0.)
-        #spec1d = np.c_[wavs, extr, extr_err]
-        #spec1d = spec1d[mask, :]
+        weights = np.expand_dims(y_mod/np.sum(y_mod), axis=1)
+        extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
+        extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
+        extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
+        mask = (extr != 0.)
+        spec1d = np.c_[wavs, extr, extr_err]
+        spec1d = spec1d[mask, :]
+        """
 
         self.spec1d = spec1d
         self.result = result
         self.profile = profile
 
-        np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8]+ "x1d.txt",
-                    spec1d)
+        np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8] + "x1d.txt",
+                   spec1d)
 
     def post_pipeline_analysis(self):
         s2d_file_list = glob.glob("s2d_files/*_s2d.fits")
@@ -823,35 +856,35 @@ class piratical_pipeline:
         # profile plot in bottom right
         profile = self.profile.astype('float64')
         profile[np.isnan(profile)] = 0
-        ax_profile = plt.subplot(gs[-1,6])
+        ax_profile = plt.subplot(gs[-1, 6])
         ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
-                            orientation='horizontal')
+                          orientation='horizontal')
         ax_profile.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
-                            label="actual extraction centroid")
+                           label="actual extraction centroid")
         ax_profile.set_yticklabels([])
 
         # Plot 1D spectrum
         spec1d = self.spec1d
 
-        ax = plt.subplot(gs[:-1,:6])
+        ax = plt.subplot(gs[:-1, :6])
         ax.plot(self.spec1d[:, 0], self.spec1d[:, 1]*10**19,
                 color="dodgerblue")
         ax.axhline(0, color='gray', ls='--', zorder=-1)
         ax.fill_between(spec1d[:, 0], 0, spec1d[:, 2]*10**19,
                         color='lightgray', zorder=-2)
 
-        ax.set_ylabel("$f_\lambda\ /\ \mathrm{10^{-19}"
-                        + "\ erg\ s^{-1}\ cm^{-2}\ \AA^{-1}}$")
+        ax.set_ylabel("$f_\\lambda\\ /\\ \\mathrm{10^{-19}"
+                      + "\\ erg\\ s^{-1}\\ cm^{-2}\\ \\AA^{-1}}$")
 
-        ax.set_xlim(spec1d[0,0]-(spec1d[-1,0]-spec1d[0,0])*0.02,
-                    spec1d[-1,0]+(spec1d[-1,0]-spec1d[0,0])*0.02)
+        ax.set_xlim(spec1d[0, 0]-(spec1d[-1, 0]-spec1d[0, 0])*0.02,
+                    spec1d[-1, 0]+(spec1d[-1, 0]-spec1d[0, 0])*0.02)
 
         mask = ((spec1d[:, 1] < np.nanmedian(spec1d[:, 1])
-                    + 1.426*5*median_abs_deviation(spec1d[:, 1],
+                 + 1.426*5*median_abs_deviation(spec1d[:, 1],
                                                 nan_policy="omit"))
                 & (spec1d[:, 1] > np.nanmedian(spec1d[:, 1])
-                    - 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                    nan_policy="omit")))
+                   - 1.426*5*median_abs_deviation(spec1d[:, 1],
+                                                  nan_policy="omit")))
 
         ymax = 1.2*10**19*np.nanmax(spec1d[mask, 1])
 
@@ -860,17 +893,17 @@ class piratical_pipeline:
         ax.set_xticklabels([])
 
         # 2D plot panel
-        ax2 = plt.subplot(gs[-1,:6])
+        ax2 = plt.subplot(gs[-1, :6])
         vmin = -1.426*median_abs_deviation(spec2d.flatten(),
-                                            nan_policy="omit")
+                                           nan_policy="omit")
         vmax = 1.426*3*median_abs_deviation(spec2d.flatten(),
                                             nan_policy="omit")
-        ax2.pcolor(np.tile(wavs, (spec2d.shape[0],1)),
-                    np.tile(np.arange(spec2d.shape[0]),
-                            (spec2d.shape[1],1)).T, spec2d,
-                    vmin=vmin, vmax=vmax, cmap='hot')
+        ax2.pcolor(np.tile(wavs, (spec2d.shape[0], 1)),
+                   np.tile(np.arange(spec2d.shape[0]),
+                           (spec2d.shape[1], 1)).T, spec2d,
+                   vmin=vmin, vmax=vmax, cmap='hot')
 
-        ax2.set_xlabel("Wavelength / \AA")
+        ax2.set_xlabel("Wavelength / \\AA")
         ax2.set_xlim(ax.get_xlim())
 
         ax2.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
