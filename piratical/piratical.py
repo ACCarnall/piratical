@@ -313,7 +313,11 @@ class piratical_pipeline:
 
         if self.gratings != "all":
             grating_mask = np.isin(matched["grating"].astype('str'), self.gratings)
-            matched = matched.groupby(grating_mask).get_group(True)
+            if np.any(grating_mask):
+                matched = matched.groupby(grating_mask).get_group(True)
+            else:
+                raise Exception("No observations found for the desired "
+                 + f"grating(s) in aperature: {self.gratings}")
 
         self.matched = matched
         for col in self.matched.columns:
