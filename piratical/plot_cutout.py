@@ -6,20 +6,18 @@ from matplotlib.colors import Normalize
 
 from astropy.io import fits
 from astropy.wcs import WCS
-from astropy.wcs.utils import skycoord_to_pixel
-from astropy.table import Table
 from astropy.coordinates import SkyCoord
 from astropy.nddata import Cutout2D
 import astropy.units as u
 
 try:
     from msaexp.msa import MSAMetafile
-    # install grizli unik
+    # pip install --no-deps msaexp grizli unik
 except ImportError:
     pass
 
 
-def cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
+def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
     mask = cat["ID_1"] == ID
 
     cat = cat.to_pandas()

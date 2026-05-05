@@ -6,11 +6,6 @@ import pandas as pd
 import jwst
 import datetime
 import warnings
-import matplotlib.pyplot as plt
-import matplotlib as mpl
-
-from scipy.stats import median_abs_deviation
-from scipy.optimize import minimize
 
 from astropy.io import fits
 from astropy.table import Table
@@ -19,12 +14,13 @@ from astropy.coordinates import SkyCoord
 from mastquery import jwst as jwst_mq
 from astropy.time import Time
 
-from jwst import datamodels
 from jwst.pipeline import Detector1Pipeline
 from jwst.pipeline import Spec2Pipeline
 from jwst.pipeline import Spec3Pipeline
 
-from .make_cutouts import cutout
+from .plot_cutout import plot_cutout
+from .plot_spectrum import plot_spectrum
+from .extract_1d import extract_1d
 
 
 class piratical_pipeline:
@@ -56,6 +52,14 @@ class piratical_pipeline:
     match_radius : float, optional
         Radius within which to match input catalogue sources to NIRSpec
         sources in arcseconds. Default value is 0.2 arcsec.
+
+    make_cutouts : bool, optional
+        Option to make cutouts showing the slit locations for each source
+
+    cutout_bg_path : str, optional
+        Path to background image to use for cutouts if make_cutouts=True.
+        Must be defined if make_cutouts=True. Should be a FITS mosaic
+        with the image in the first (zero index) HDU extension.
     """
 
     def __init__(self, catalogue_name, force_mast_update=False,
@@ -103,7 +107,7 @@ class piratical_pipeline:
 
         self.get_all_exposures()
         self.pull_msa_files()
-        self.aperture_match()
+        self.get_input_catalogue_matches()
 
     def get_all_exposures(self):
 
@@ -120,7 +124,7 @@ class piratical_pipeline:
 
             return
 
-        print("\nQuerying MAST for all NIRSpec exposures...")
+        print("\nPiratical: querying MAST for all NIRSpec exposures...")
 
         # Controls what's printed to terminal whilst the query is running
         fmt_str = "%(module)s.%(funcName)s : %(levelname)s : %(message)s"
@@ -204,7 +208,7 @@ class piratical_pipeline:
 
         msa_files = ["msa_files/" + file for file in msa_files]
 
-        print("\nProcessing MSA files...\n")
+        print("\nPiratical: processing MSA files...\n")
 
         # Merge all msa files to one catalogue
         matched_tables = []
@@ -281,7 +285,7 @@ class piratical_pipeline:
 
         self.all_obs = final
 
-    def aperture_match(self):
+    def get_input_catalogue_matches(self):
 
         # Match with exposure table to find exposures object is in
         cat = self.catalogue
@@ -323,16 +327,7 @@ class piratical_pipeline:
         for col in self.matched.columns:
             if self.matched[col].dtype == "object":
                 self.matched[col] = self.matched[col].str.decode("utf-8")
-        """
-        test = self.matched.groupby(self.matched["ID_1"] == 63107).get_group(True)
-        print(test[["ID_1", "msa_metadata_id", "fileSetName", "grating"]])
-        print(test.columns)
 
-        test = self.matched.groupby(self.matched["ID_1"] == 111711).get_group(True)
-        print(test[["ID_1", "msa_metadata_id", "fileSetName", "grating"]])
-        print(test.columns)
-        input()
-        """
         matched = matched.copy()
         # Make catalogue to save for user detailing each s2d file to be made
         filebase = self.matched["fileSetName"].astype(str).str.split("_").str[0]
@@ -379,15 +374,19 @@ class piratical_pipeline:
 
             for ID in object_list:
                 id_mask = (self.matched["ID_1"] == ID)
-                obj_matched = self.matched.groupby(id_mask).get_group(True)
+
+                try:
+                    obj_matched = self.matched.groupby(id_mask).get_group(True)
+                except KeyError:
+                    continue
 
                 msa_paths = obj_matched["msa_file"].tolist()
                 msa_paths = ["msa_files/" + path for path in msa_paths]
                 msa_metadata_ids = obj_matched["msa_metadata_id"].tolist()
-                cutout(ID, self.catalogue, self.cutout_bg_path, msa_paths,
-                       msa_metadata_ids)
+                plot_cutout(ID, self.catalogue, self.cutout_bg_path, msa_paths,
+                            msa_metadata_ids)
 
-        print("\nPiratical: Table of NIRSpec observations for input catalogue "
+        print("\nPiratical: table of NIRSpec observations for input catalogue "
               + "has been saved to", out_cat_name, "To download and reduce "
               + "the corresponding data, execute the run_pipeline() method.\n")
 
@@ -468,7 +467,7 @@ class piratical_pipeline:
         if self.skip_l1_pipeline:
             return
 
-        print("\nRunning level 1 pipeline...\n")
+        print("\nPiratical: running level 1 pipeline...\n")
 
         for file in self.uncal_files:
 
@@ -502,6 +501,8 @@ class piratical_pipeline:
 
         # Download level 2 association files
         l2_asn_files = self.req_l2_asn_files
+
+        print("\nPiratical: downloading level 2 association files...\n")
 
         for l2_asn_file in l2_asn_files:
 
@@ -555,10 +556,10 @@ class piratical_pipeline:
 
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
-        print("\nRunning level 2 pipeline...\n")
+        print("\nPiratical: running level 2 pipeline...\n")
 
         # Load up association files
-        asc2_list = glob.glob("rate_files/*_spec2_*_asn.json")
+        asc2_list = ["rate_files/" + file for file in l2_asn_files]
 
         # Run level 2 pipeline
         for i in range(len(asc2_list)):
@@ -646,7 +647,7 @@ class piratical_pipeline:
                     + '", "exptype": "science"}]}]}\n')
             f.close()
 
-        print("\nRunning level 3 pipeline...\n")
+        print("\nPiratical: running level 3 pipeline...\n")
 
         # Load up L3 association files
         asc3_list = glob.glob("cal_files/*_spec3_asn.json")
@@ -682,260 +683,10 @@ class piratical_pipeline:
 
         os.system("rm cal_files/*_dummy.fits")
 
-    def _get_wavs(self, reduced):
-        reducedsci = reduced.data
-        wcsobj = reduced.meta.wcs
-        y, x = np.mgrid[:reducedsci.shape[0], : reducedsci.shape[1]]
-        det2sky = wcsobj.get_transform('detector', 'world')
-        reducedra, reduceddec, reducedwave = det2sky(x, y)
-        return reducedwave[0, :]
-
-    def _model(self, param, x_vals):
-        return param[0]*np.exp(-0.5*(x_vals-param[1])**2/param[2]**2)
-
-    def _chisq(self, x, args):
-        x_vals = args[0]
-        y_vals = args[1]
-        y_start = args[2]
-
-        mod = self._model(x, x_vals)
-
-        # Controls how far the centroid can stray from input position
-        if np.abs(y_start - x[1]) > self.y_tolerance:
-            return 9.9*10**99
-
-        return np.nansum((mod - y_vals)**2)
-
-    def rolling_extraction(self, wavs, spec2d, spec2d_err, full_result,
-                           half_width_pix,  weights_collapsed):
-
-        # the range in spec2d we want to keep, all other weights set to 0
-        clip = [int(np.round(full_result['x'][1]
-                             - 3*full_result['x'][2])),
-                int(np.round(full_result['x'][1]
-                             + 3*full_result['x'][2]))]
-
-        weights = np.zeros(spec2d.shape)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            for i in range(spec2d.shape[1]):
-                left = np.max([i-half_width_pix, 0])
-                right = np.min([spec2d.shape[1], i+half_width_pix+1])
-                if np.isnan(spec2d[:, left:right]).all():
-                    weights[:, i] = 0
-                else:
-                    # check if the snr is too low for this slice
-                    snr = np.nansum(spec2d[clip[0]:clip[1]+1, i])
-                    err_slice = spec2d_err[clip[0]:clip[1]+1, i]**2
-                    snr /= np.sqrt(np.nansum(err_slice))
-
-                    if snr < 5 or np.isnan(snr):
-                        # set weights with the collapsed weights
-                        weights[:, i] = weights_collapsed
-                    else:
-                        profile = 10**20*np.nanmedian(spec2d[:, left:right],
-                                                      axis=1)
-                        profile[profile < 0] = 0.
-                        profile[np.isnan(list(profile))] = 0.
-                        # remove outside source range
-                        profile[:clip[0]] = 0.
-                        profile[clip[1]+1:] = 0.
-                        if np.sum(profile) == 0:
-                            weights[:, i] = weights_collapsed
-                        else:
-                            profile /= np.sum(profile)
-                            weights[:, i] = profile
-
-        # Do optimal extraction
-        extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
-        extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
-        extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
-
-        spec1d = np.c_[wavs, extr, extr_err]
-
-        return spec1d
-
-    def extract_1d(self, s2d_file, y_centroid=None, y_tolerance=2,
-                   y_max_width=2, width_pix=51):
-
-        reduced = datamodels.open(s2d_file)
-
-        self.y_tolerance = y_tolerance
-
-        # Units are inconsistent between output files, fix to cgs
-        photmjsr = reduced.meta.photometry.conversion_megajanskys
-
-        wavs = self._get_wavs(reduced)*10000
-        spec2d = reduced.data*10**-17*2.9979*10**18/wavs**2/photmjsr
-        spec2d_err = reduced.err*10**-17*2.9979*10**18/wavs**2/photmjsr
-
-        # Weirdly in some cases all the errors are zero, not sure why
-        if np.nansum(spec2d_err) == 0:
-            spec2d_err += 1.
-        else:
-            spec2d_err[spec2d_err == 0] = np.nan
-
-        x = np.arange(spec2d.shape[0])
-
-        # Fit the full profile to get centroids
-
-        profile = 10**20*np.nanmedian(spec2d, axis=1)
-        profile[profile < 0] = 0.
-
-        # This is where you specify the y centroid for the 1D extraction
-        if y_centroid is None:
-            y_start = np.nanargmax(profile[5:-5]) + 5
-        else:
-            y_start = y_centroid
-
-        """
-        # Attempt to figure out y centroids from msa metafile
-        msametfl = reduced.meta.instrument.msa_metadata_file
-        msametid = reduced.meta.instrument.msa_metadata_id
-        shut = Table.read("rate_files/" + msametfl, hdu=2).to_pandas()
-        shut = shut.groupby(shut["dither_point_index"] == 1).get_group(True)
-        shut = shut.groupby(shut["msa_metadata_id"] == msametid).get_group(True)
-        print(shut["primary_source"].values)
-        filebase = s2d_file.split("_")[2] + "_" + s2d_file.split("_")[3]
-        mask = self.matched["fileSetName"].str.contains(filebase)
-        mask2 = shut["source_id"] == self.matched["source_id"][mask].values[0]
-        source_shut = shut.groupby(mask2).get_group(True)
-        if len(source_shut) > 1:
-            primary_mask = (source_shut["primary_source"] == "Y")
-            source_shut = source_shut.groupby(primary_mask).get_group(True)
-
-        obj_shut_col = source_shut["shutter_column"].values[0]
-        shut_col_min = np.min(shut["shutter_column"].values)
-
-        shutter_height_pix = (0.46+0.07)/0.1
-
-        n_shut = (obj_shut_col - shut_col_min)
-
-        if len(shut) < 3:
-            n_shut += 3 - len(shut)
-
-        #          + source_shut["estimated_source_in_shutter_y"].values[0]
-        print(n_shut, source_shut["estimated_source_in_shutter_y"].values[0])
-        y_start = (spec2d.shape[0] - 2 - (n_shut*shutter_height_pix + 0.7
-                   + source_shut["estimated_source_in_shutter_y"].values[0]*4.6)
-        print("Initial guess for y centroid:", y_start)
-        input()
-        """
-
-        # Fit the 1D extraction profile
-        result = minimize(self._chisq, [1., y_start, 1.],
-                          args=[x, profile, y_start],
-                          bounds=[(None, None), (y_start-5, y_start+5),
-                                  (0, y_max_width)])
-
-        y_mod = self._model(result["x"], x)
-        weights_collapsed = y_mod/np.sum(y_mod)
-        spec1d = self.rolling_extraction(wavs, spec2d, spec2d_err, result,
-                                         int((width_pix-1)/2),
-                                         weights_collapsed)
-        spec1d_mask = np.invert(np.isnan(spec1d[:, 1]))
-        spec1d = spec1d[spec1d_mask, :]
-
-        """
-        # Simplest 1D extraction from Adam's old code
-        weights = np.expand_dims(y_mod/np.sum(y_mod), axis=1)
-        extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
-        extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
-        extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
-        mask = (extr != 0.)
-        spec1d = np.c_[wavs, extr, extr_err]
-        spec1d = spec1d[mask, :]
-        """
-
-        self.spec1d = spec1d
-        self.result = result
-        self.profile = profile
-
-        np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8] + "x1d.txt",
-                   spec1d)
-
     def post_pipeline_analysis(self):
         s2d_file_list = glob.glob("s2d_files/*_s2d.fits")
 
         for s2d_file in s2d_file_list:
 
-            self.extract_1d(s2d_file)
-            self.make_plot(s2d_file)
-
-    def make_plot(self, s2d_file):
-        # Make plot
-        reduced = datamodels.open(s2d_file)
-        # Units are inconsistent between output files, fix to cgs
-        photmjsr = reduced.meta.photometry.conversion_megajanskys
-
-        wavs = self._get_wavs(reduced)*10000
-        spec2d = reduced.data*10**-17*2.9979*10**18/wavs**2/photmjsr
-        spec2d_err = reduced.err*10**-17*2.9979*10**18/wavs**2/photmjsr
-        spec2d_err[spec2d_err == 0] = np.nan
-
-        x = np.arange(spec2d.shape[0])
-
-        plt.figure(figsize=(12, 5))
-        gs = mpl.gridspec.GridSpec(3, 7, hspace=0.1, wspace=0.1)
-
-        # profile plot in bottom right
-        profile = self.profile.astype('float64')
-        profile[np.isnan(profile)] = 0
-        ax_profile = plt.subplot(gs[-1, 6])
-        ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
-                          orientation='horizontal')
-        ax_profile.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
-                           label="actual extraction centroid")
-        ax_profile.set_yticklabels([])
-
-        # Plot 1D spectrum
-        spec1d = self.spec1d
-
-        ax = plt.subplot(gs[:-1, :6])
-        ax.plot(self.spec1d[:, 0], self.spec1d[:, 1]*10**19,
-                color="dodgerblue")
-        ax.axhline(0, color='gray', ls='--', zorder=-1)
-        ax.fill_between(spec1d[:, 0], 0, spec1d[:, 2]*10**19,
-                        color='lightgray', zorder=-2)
-
-        ax.set_ylabel("$f_\\lambda\\ /\\ \\mathrm{10^{-19}"
-                      + "\\ erg\\ s^{-1}\\ cm^{-2}\\ \\AA^{-1}}$")
-
-        ax.set_xlim(spec1d[0, 0]-(spec1d[-1, 0]-spec1d[0, 0])*0.02,
-                    spec1d[-1, 0]+(spec1d[-1, 0]-spec1d[0, 0])*0.02)
-
-        mask = ((spec1d[:, 1] < np.nanmedian(spec1d[:, 1])
-                 + 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                nan_policy="omit"))
-                & (spec1d[:, 1] > np.nanmedian(spec1d[:, 1])
-                   - 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                  nan_policy="omit")))
-
-        ymax = 1.2*10**19*np.nanmax(spec1d[mask, 1])
-
-        ax.set_ylim(-0.1*ymax, ymax)
-        ax.set_title(s2d_file.split('/')[-1])
-        ax.set_xticklabels([])
-
-        # 2D plot panel
-        ax2 = plt.subplot(gs[-1, :6])
-        vmin = -1.426*median_abs_deviation(spec2d.flatten(),
-                                           nan_policy="omit")
-        vmax = 1.426*3*median_abs_deviation(spec2d.flatten(),
-                                            nan_policy="omit")
-        ax2.pcolor(np.tile(wavs, (spec2d.shape[0], 1)),
-                   np.tile(np.arange(spec2d.shape[0]),
-                           (spec2d.shape[1], 1)).T, spec2d,
-                   vmin=vmin, vmax=vmax, cmap='hot')
-
-        ax2.set_xlabel("Wavelength / \\AA")
-        ax2.set_xlim(ax.get_xlim())
-
-        ax2.axhline(self.result["x"][1], color="blue", lw=0.5, ls="--",
-                    label="actual extraction centroid")
-
-        ax2.set_facecolor('lightgray')
-        ax_profile.set_ylim(ax2.get_ylim())
-
-        plt.savefig("plots/" + s2d_file.split('/')[1][:-9] + ".pdf",
-                    bbox_inches="tight")
+            self.spec1d, self.result, self.profile = extract_1d(s2d_file)
+            plot_spectrum(s2d_file, self.spec1d, self.result, self.profile)
