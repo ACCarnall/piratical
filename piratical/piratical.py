@@ -606,7 +606,6 @@ class piratical_pipeline:
             mask = np.isin(cal_files_base, unique[i])
 
             for file in cal_files_no_dummy[mask]:
-                print(file)
                 if file.endswith("nrs1_cal.fits"):
                     mirror_file = file.replace("nrs1_cal.fits",
                                                "nrs2_cal.fits")
