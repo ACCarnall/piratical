@@ -672,6 +672,7 @@ class piratical_pipeline:
         asc3_list = glob.glob("cal_files/*_spec3_asn.json")
 
         # Run level 3 pipeline
+        self.l3_output_s2d_files = []
         for i in range(len(asc3_list)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -696,6 +697,13 @@ class piratical_pipeline:
                               + self.matched["ID_1"].iloc[i].astype(str) + "_"
                               + self.matched["grating"].iloc[i] + "_"
                               + filebase + "_s2d.fits")
+
+                    # append to the list of reduced s2d files
+                    self.l3_output_s2d_files.append(
+                        self.matched["ID_1"].iloc[i].astype(str) + "_"
+                        + self.matched["grating"].iloc[i] + "_"
+                        + filebase + "_s2d.fits"
+                        )
 
             os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                       + " s2d_files/*cal.fits")
@@ -875,7 +883,10 @@ class piratical_pipeline:
                    spec1d)
 
     def post_pipeline_analysis(self):
-        s2d_file_list = glob.glob("s2d_files/*_s2d.fits")
+        # load list of s2d products
+        existing_s2d_files = glob.glob("s2d_files/*_s2d.fits")
+        required_s2d_files = ["s2d_files/"+i for i in self.l3_output_s2d_files]
+        s2d_file_list = list(set(required_s2d_files) & set(existing_s2d_files))
 
         for s2d_file in s2d_file_list:
 
