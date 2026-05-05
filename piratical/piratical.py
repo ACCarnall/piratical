@@ -22,6 +22,9 @@ from .plot_cutout import plot_cutout
 from .plot_spectrum import plot_spectrum
 from .extract_1d import extract_1d
 
+# disable INFO level pipeline logs to be printed
+log.disable(log.INFO)
+
 
 class piratical_pipeline:
     """
@@ -579,35 +582,19 @@ class piratical_pipeline:
                 except jwst.assign_wcs.util.NoDataOnDetectorError:
                     pass
 
+        # remove s2d and x1d files from the cal_files directory
+        for f in self.uncal_files:
+            if os.path.isfile(f"cal_files/{f[:-10]}s2d.fits"):
+                os.system(f"rm cal_files/{f[:-10]}s2d.fits")
+            if os.path.isfile(f"cal_files/{f[:-10]}x1d.fits"):
+                os.system(f"rm cal_files/{f[:-10]}x1d.fits")
+
     def run_l3_pipeline(self):
 
         # Load up list of level 2b products
-        cal_files = glob.glob("cal_files/*_cal.fits")
-
-        # L2 pipeline refuses to reduce if no slits open on detector
-        # L3 pipeline refuses to run unless nrs1 and nrs2 files exist
-        # So make dummy files, add to asn file, delete after L3 pipe
-        sep = pd.Series(cal_files).str.split("_")
-        cal_files_base = sep.str[0] + "_" + sep.str[1] + "_" + sep.str[2]
-        unique = cal_files_base.drop_duplicates().values
-        cal_files_no_dummy = np.copy(np.array(cal_files))
-
-        for i in range(len(unique)):
-            mask = np.isin(cal_files_base, unique[i])
-
-            for file in cal_files_no_dummy[mask]:
-                if file.endswith("nrs1_cal.fits"):
-                    mirror_file = file.replace("nrs1_cal.fits",
-                                               "nrs2_cal.fits")
-
-                elif file.endswith("nrs2_cal.fits"):
-                    mirror_file = file.replace("nrs2_cal.fits",
-                                               "nrs1_cal.fits")
-
-                if not np.max(np.isin(cal_files_no_dummy[mask], mirror_file)):
-                    cal_files.append(mirror_file[:-5] + "_dummy.fits")
-                    os.system("cp " + file + " " + mirror_file[:-5]
-                              + "_dummy.fits")
+        existing_cal_files = glob.glob("cal_files/*_cal.fits")
+        required_cal_files = ["cal_files/" + i[:-10] + "cal.fits" for i in self.uncal_files]
+        cal_files = list(set(required_cal_files) & set(existing_cal_files))
 
         # Find unique datasets to run level 3 pipeline on
         sep = pd.Series(cal_files).str.split("_")
@@ -657,14 +644,16 @@ class piratical_pipeline:
         asc3_list = glob.glob("cal_files/*_spec3_asn.json")
 
         # Run level 3 pipeline
+        self.l3_output_s2d_files = []
         for i in range(len(asc3_list)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 print(i+1, "of", len(asc3_list), asc3_list[i].split("/")[1])
-                spec3 = Spec3Pipeline()
-                spec3.save_results = True
-                spec3.output_dir = "s2d_files"
-                spec3.run(asc3_list[i])
+                result = Spec3Pipeline.call(asc3_list[i],
+                    input_dir="cal_files",
+                    output_dir="s2d_files",
+                    save_results=True,
+                )
 
             # Rename output s2d files and delete junk outputs
             for i in range(len(self.matched)):
@@ -682,13 +671,21 @@ class piratical_pipeline:
                               + self.matched["grating"].iloc[i] + "_"
                               + filebase + "_s2d.fits")
 
+                    # append to the list of reduced s2d files
+                    self.l3_output_s2d_files.append(
+                        self.matched["ID_1"].iloc[i].astype(str) + "_"
+                        + self.matched["grating"].iloc[i] + "_"
+                        + filebase + "_s2d.fits"
+                        )
+
             os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                       + " s2d_files/*cal.fits")
 
-        os.system("rm cal_files/*_dummy.fits")
-
     def post_pipeline_analysis(self):
-        s2d_file_list = glob.glob("s2d_files/*_s2d.fits")
+        # load list of s2d products
+        existing_s2d_files = glob.glob("s2d_files/*_s2d.fits")
+        required_s2d_files = ["s2d_files/"+i for i in self.l3_output_s2d_files]
+        s2d_file_list = list(set(required_s2d_files) & set(existing_s2d_files))
 
         for s2d_file in s2d_file_list:
 
