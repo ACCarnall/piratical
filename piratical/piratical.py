@@ -567,21 +567,21 @@ class piratical_pipeline:
 
         # Run level 2 pipeline
         self.l2_output_cal_files = []
-        for i in range(len(asc2_list_to_run)):
+        for i in range(len(asc2_list)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                print(i+1, "of", len(asc2_list_to_run), asc2_list_to_run[i].split("/")[1])
+                print(i+1, "of", len(asc2_list), asc2_list[i].split("/")[1])
                 spec2 = Spec2Pipeline()
                 spec2.save_results = True
                 spec2.output_dir = "cal_files"
 
                 try:
-                    result = spec2.run(asc2_list_to_run[i])
+                    result = spec2.run(asc2_list[i])
                 except jwst.assign_wcs.util.NoDataOnDetectorError:
                     pass
 
                 # remove s2d and x1d files from the cal_files directory
-                output_name = json.load(open(asc2_list_to_run[i], 'r'))["products"][0]["name"]
+                output_name = json.load(open(asc2_list[i], 'r'))["products"][0]["name"]
                 if os.path.isfile(f"cal_files/{output_name}_s2d.fits"):
                     os.system(f"rm cal_files/{output_name}_s2d.fits")
                 if os.path.isfile(f"cal_files/{output_name}_x1d.fits"):
