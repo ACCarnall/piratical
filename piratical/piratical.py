@@ -594,31 +594,6 @@ class piratical_pipeline:
         required_cal_files = ["cal_files/" + i[:-10] + "cal.fits" for i in self.uncal_files]
         cal_files = list(set(required_cal_files) & set(existing_cal_files))
 
-        # L2 pipeline refuses to reduce if no slits open on detector
-        # L3 pipeline refuses to run unless nrs1 and nrs2 files exist
-        # So make dummy files, add to asn file, delete after L3 pipe
-        sep = pd.Series(cal_files).str.split("_")
-        cal_files_base = sep.str[0] + "_" + sep.str[1] + "_" + sep.str[2]
-        unique = cal_files_base.drop_duplicates().values
-        cal_files_no_dummy = np.copy(np.array(cal_files))
-
-        for i in range(len(unique)):
-            mask = np.isin(cal_files_base, unique[i])
-
-            for file in cal_files_no_dummy[mask]:
-                if file.endswith("nrs1_cal.fits"):
-                    mirror_file = file.replace("nrs1_cal.fits",
-                                               "nrs2_cal.fits")
-
-                elif file.endswith("nrs2_cal.fits"):
-                    mirror_file = file.replace("nrs2_cal.fits",
-                                               "nrs1_cal.fits")
-
-                if not np.max(np.isin(cal_files_no_dummy[mask], mirror_file)):
-                    cal_files.append(mirror_file[:-5] + "_dummy.fits")
-                    os.system("cp " + file + " " + mirror_file[:-5]
-                              + "_dummy.fits")
-
         # Find unique datasets to run level 3 pipeline on
         sep = pd.Series(cal_files).str.split("_")
 
