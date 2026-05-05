@@ -515,9 +515,9 @@ class piratical_pipeline:
                 continue
 
             os.system("curl -H --globoff --location-trusted -f --progress-bar "
-                    + "--output ./rate_files/" + l2_asn_file
-                    + " https://mast.stsci.edu/api/v0.1/Download/file"
-                    + "?uri=mast:JWST/product/" + l2_asn_file)
+                      + "--output ./rate_files/" + l2_asn_file
+                      + " https://mast.stsci.edu/api/v0.1/Download/file"
+                      + "?uri=mast:JWST/product/" + l2_asn_file)
 
         msa_files = self.req_msa_files
 
@@ -528,21 +528,21 @@ class piratical_pipeline:
             shut_pd = shut.to_pandas()
 
             unique = (shut_pd["source_id"].astype(str).values
-                    + "_" + shut_pd["msa_metadata_id"].astype(str).values
-                    + "_" + msa_files[i])
+                      + "_" + shut_pd["msa_metadata_id"].astype(str).values
+                      + "_" + msa_files[i])
             newcol = fits.Column(name="id_msam_msafile", format="50A",
-                                array=(unique))
+                                 array=(unique))
 
             msam[2] = fits.BinTableHDU.from_columns(newcol + msam[2].columns,
                                                     name="SHUTTER_INFO")
 
             unique = (self.matched["source_id"].astype(str).values + "_"
-                    + self.matched["msa_metadata_id"].astype(str).values
-                    + "_" + self.matched["msametfl"].values)
+                      + self.matched["msa_metadata_id"].astype(str).values
+                      + "_" + self.matched["msametfl"].values)
             self.matched["id_msam_msafile"] = unique
 
             mask = np.isin(msam[2].data["id_msam_msafile"],
-                        self.matched["id_msam_msafile"].values)
+                           self.matched["id_msam_msafile"].values)
 
             slit_ids = np.unique(msam[2].data["slitlet_id"][mask])
             mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
@@ -555,9 +555,9 @@ class piratical_pipeline:
                 s_mask = (msam[2].data["slitlet_id"] == slit_id)
                 if np.all(msam[2].data["primary_source"][s_mask] == "N"):
                     p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
-                                    self.matched["id_msam_msafile"].values)
+                                     self.matched["id_msam_msafile"].values)
                     msam[2].data["primary_source"][s_mask] = np.where(p_mask,
-                                                                    "Y", "N")
+                                                                      "Y", "N")
 
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
@@ -567,7 +567,6 @@ class piratical_pipeline:
         asc2_list = ["rate_files/" + file for file in l2_asn_files]
 
         # Run level 2 pipeline
-        self.l2_output_cal_files = []
         for i in range(len(asc2_list)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -588,14 +587,11 @@ class piratical_pipeline:
                 if os.path.isfile(f"cal_files/{output_name}_x1d.fits"):
                     os.system(f"rm cal_files/{output_name}_x1d.fits")
 
-                # append to the list of reduced l2 cal products
-                self.l2_output_cal_files.append(output_name+'_cal.fits')
-
     def run_l3_pipeline(self):
 
         # Load up list of level 2b products
         existing_cal_files = glob.glob("cal_files/*_cal.fits")
-        required_cal_files = ["cal_files/"+i for i in self.l2_output_cal_files]
+        required_cal_files = ["cal_files/" + i[:-10] + "cal.fits" for i in self.uncal_files]
         cal_files = list(set(required_cal_files) & set(existing_cal_files))
 
         # L2 pipeline refuses to reduce if no slits open on detector
@@ -610,6 +606,7 @@ class piratical_pipeline:
             mask = np.isin(cal_files_base, unique[i])
 
             for file in cal_files_no_dummy[mask]:
+                print(file)
                 if file.endswith("nrs1_cal.fits"):
                     mirror_file = file.replace("nrs1_cal.fits",
                                                "nrs2_cal.fits")
