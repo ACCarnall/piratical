@@ -568,6 +568,7 @@ class piratical_pipeline:
         asc2_list_to_run = list(set(required_asc2_list) & set(local_asc2_list))
 
         # Run level 2 pipeline
+        self.l2_output_cal_files = []
         for i in range(len(asc2_list_to_run)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -588,10 +589,15 @@ class piratical_pipeline:
                 if os.path.isfile(f"cal_files/{output_name}_x1d.fits"):
                     os.system(f"rm cal_files/{output_name}_x1d.fits")
 
+                # append to the list of reduced l2 cal products
+                self.l2_output_cal_files.append(output_name+'_cal.fits')
+
     def run_l3_pipeline(self):
 
         # Load up list of level 2b products
-        cal_files = glob.glob("cal_files/*_cal.fits")
+        existing_cal_files = glob.glob("cal_files/*_cal.fits")
+        required_cal_files = ["cal_files/"+i for i in self.l2_output_cal_files]
+        cal_files = list(set(required_cal_files) & set(existing_cal_files))
 
         # L2 pipeline refuses to reduce if no slits open on detector
         # L3 pipeline refuses to run unless nrs1 and nrs2 files exist
