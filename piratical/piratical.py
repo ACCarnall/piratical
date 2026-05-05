@@ -22,6 +22,9 @@ from .plot_cutout import plot_cutout
 from .plot_spectrum import plot_spectrum
 from .extract_1d import extract_1d
 
+# disable INFO level pipeline logs to be printed
+log.disable(log.INFO)
+
 
 class piratical_pipeline:
     """
@@ -669,10 +672,11 @@ class piratical_pipeline:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 print(i+1, "of", len(asc3_list), asc3_list[i].split("/")[1])
-                spec3 = Spec3Pipeline()
-                spec3.save_results = True
-                spec3.output_dir = "s2d_files"
-                spec3.run(asc3_list[i])
+                result = Spec3Pipeline.call(asc3_list[i],
+                    input_dir="cal_files",
+                    output_dir="s2d_files",
+                    save_results=True,
+                )
 
             # Rename output s2d files and delete junk outputs
             for i in range(len(self.matched)):
