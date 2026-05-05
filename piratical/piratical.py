@@ -513,9 +513,9 @@ class piratical_pipeline:
                 continue
 
             os.system("curl -H --globoff --location-trusted -f --progress-bar "
-                      + "--output ./rate_files/" + l2_asn_file
-                      + " https://mast.stsci.edu/api/v0.1/Download/file"
-                      + "?uri=mast:JWST/product/" + l2_asn_file)
+                    + "--output ./rate_files/" + l2_asn_file
+                    + " https://mast.stsci.edu/api/v0.1/Download/file"
+                    + "?uri=mast:JWST/product/" + l2_asn_file)
 
         msa_files = self.req_msa_files
 
@@ -526,21 +526,21 @@ class piratical_pipeline:
             shut_pd = shut.to_pandas()
 
             unique = (shut_pd["source_id"].astype(str).values
-                      + "_" + shut_pd["msa_metadata_id"].astype(str).values
-                      + "_" + msa_files[i])
+                    + "_" + shut_pd["msa_metadata_id"].astype(str).values
+                    + "_" + msa_files[i])
             newcol = fits.Column(name="id_msam_msafile", format="50A",
-                                 array=(unique))
+                                array=(unique))
 
             msam[2] = fits.BinTableHDU.from_columns(newcol + msam[2].columns,
                                                     name="SHUTTER_INFO")
 
             unique = (self.matched["source_id"].astype(str).values + "_"
-                      + self.matched["msa_metadata_id"].astype(str).values
-                      + "_" + self.matched["msametfl"].values)
+                    + self.matched["msa_metadata_id"].astype(str).values
+                    + "_" + self.matched["msametfl"].values)
             self.matched["id_msam_msafile"] = unique
 
             mask = np.isin(msam[2].data["id_msam_msafile"],
-                           self.matched["id_msam_msafile"].values)
+                        self.matched["id_msam_msafile"].values)
 
             slit_ids = np.unique(msam[2].data["slitlet_id"][mask])
             mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
@@ -553,28 +553,30 @@ class piratical_pipeline:
                 s_mask = (msam[2].data["slitlet_id"] == slit_id)
                 if np.all(msam[2].data["primary_source"][s_mask] == "N"):
                     p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
-                                     self.matched["id_msam_msafile"].values)
+                                    self.matched["id_msam_msafile"].values)
                     msam[2].data["primary_source"][s_mask] = np.where(p_mask,
-                                                                      "Y", "N")
+                                                                    "Y", "N")
 
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
         print("\nRunning level 2 pipeline...\n")
 
         # Load up association files
-        asc2_list = glob.glob("rate_files/*_spec2_*_asn.json")
+        local_asc2_list = glob.glob("rate_files/*_spec2_*_asn.json")
+        required_asc2_list = ["rate_files/"+i for i in self.req_l2_asn_files]
+        asc2_list_to_run = list(set(required_asc2_list) & set(local_asc2_list))
 
         # Run level 2 pipeline
-        for i in range(len(asc2_list)):
+        for i in range(len(asc2_list_to_run)):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                print(i+1, "of", len(asc2_list), asc2_list[i].split("/")[1])
+                print(i+1, "of", len(asc2_list_to_run), asc2_list_to_run[i].split("/")[1])
                 spec2 = Spec2Pipeline()
                 spec2.save_results = True
                 spec2.output_dir = "cal_files"
 
                 try:
-                    result = spec2.run(asc2_list[i])
+                    result = spec2.run(asc2_list_to_run[i])
                 except jwst.assign_wcs.util.NoDataOnDetectorError:
                     pass
 
