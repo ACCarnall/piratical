@@ -584,8 +584,10 @@ class piratical_pipeline:
 
         # remove s2d and x1d files from the cal_files directory
         for f in self.uncal_files:
-            os.system(f"rm cal_files/{f[:-10]}s2d.fits")
-            os.system(f"rm cal_files/{f[:-10]}x1d.fits")
+            if os.path.isfile(f"cal_files/{f[:-10]}s2d.fits"):
+                os.system(f"rm cal_files/{f[:-10]}s2d.fits")
+            if os.path.isfile(f"cal_files/{f[:-10]}x1d.fits"):
+                os.system(f"rm cal_files/{f[:-10]}x1d.fits")
 
     def run_l3_pipeline(self):
 
@@ -678,8 +680,6 @@ class piratical_pipeline:
 
             os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                       + " s2d_files/*cal.fits")
-
-        os.system("rm cal_files/*_dummy.fits")
 
     def post_pipeline_analysis(self):
         # load list of s2d products
