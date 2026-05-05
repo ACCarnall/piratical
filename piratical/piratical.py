@@ -6,7 +6,6 @@ import pandas as pd
 import jwst
 import datetime
 import warnings
-import json
 
 from astropy.io import fits
 from astropy.table import Table
