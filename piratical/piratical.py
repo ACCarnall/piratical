@@ -34,7 +34,8 @@ class piratical_pipeline:
     Parameters
     ----------
     catalogue : str or astropy Table or pandas DataFrame
-        Catalogue of sources to search for NIRSpec MSA data on
+        Catalogue of sources to search for NIRSpec MSA data on. Must have
+        columns ID, RA, DEC at minimum.
 
     force_mast_update : bool, optional
         Forces the code to re-query MAST for exposures and re-download
@@ -45,7 +46,7 @@ class piratical_pipeline:
         the rate files from MAST. Much faster and uses less disk space
         but the MAST rate files don't have the flicker noise correction
         applied. I'd recommend skipping L1 for a first look at the data,
-        then re-running with the L1 pipeline to get final science spectra
+        then re-running with the L1 pipeline to get science spectra.
 
     gratings : list or "all", optional
         Can be used to restrict which optical elements to pull data for.
@@ -57,17 +58,35 @@ class piratical_pipeline:
         sources in arcseconds. Default value is 0.2 arcsec.
 
     make_cutouts : bool, optional
-        Option to make cutouts showing the slit locations for each source
+        Option to make cutouts showing slit locations for each source.
 
     cutout_bg_path : str, optional
         Path to background image to use for cutouts if make_cutouts=True.
         Must be defined if make_cutouts=True. Should be a FITS mosaic
         with the image in the first (zero index) HDU extension.
+
+    force_rerun_l1 : bool, optional
+        Do not use any existing level 2a products (rate files), always
+        re-run level 1 pipeline on all uncal files to make new rate files
+        Defaults to False as the L1 pipeline takes forever.
+
+    force_rerun_l2 : bool, optional
+        Do not use any existing level 2b products (cal files), always
+        re-run level 2 pipeline on all level 2 association files (i.e.
+        rate files) to make new cal files. Defaults to True and False
+        isn't yet connected up so won't do anything.
+
+    force_rerun_l3 : bool, optional
+        Do not use any existing level 3 products (s2d files), always
+        re-run level 3 pipeline on all level 3 association files to make
+        new s2d files. Defaults to True and False isn't yet connected up
+        so won't do anything.
     """
 
     def __init__(self, catalogue_name, force_mast_update=False,
                  skip_l1_pipeline=False, gratings="all", match_radius=0.2,
-                 make_cutouts=False, cutout_bg_path=None):
+                 make_cutouts=False, cutout_bg_path=None, force_rerun_l1=False,
+                 force_rerun_l2=True, force_rerun_l3=True):
 
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
@@ -76,6 +95,9 @@ class piratical_pipeline:
         self.match_radius = match_radius
         self.make_cutouts = make_cutouts
         self.cutout_bg_path = cutout_bg_path
+        self.force_rerun_l1 = force_rerun_l1
+        self.force_rerun_l2 = force_rerun_l2
+        self.force_rerun_l3 = force_rerun_l3
         self.catalogue = Table.read(self.catalogue_name)
 
         lowercase_cols = self.catalogue.to_pandas().columns.str.lower()
@@ -323,12 +345,13 @@ class piratical_pipeline:
                              all_obj_dupe.reset_index(drop=True)], axis=1)
 
         if self.gratings != "all":
-            grating_mask = np.isin(matched["grating"].astype('str'), self.gratings)
+            grating_mask = np.isin(matched["grating"].astype('str'),
+                                   self.gratings)
             if np.any(grating_mask):
                 matched = matched.groupby(grating_mask).get_group(True)
             else:
                 raise Exception("No observations found for the desired "
-                 + f"grating(s) in aperature: {self.gratings}")
+                                + f"grating(s): {self.gratings}")
 
         self.matched = matched
         for col in self.matched.columns:
@@ -337,9 +360,9 @@ class piratical_pipeline:
 
         matched = matched.copy()
         # Make catalogue to save for user detailing each s2d file to be made
-        filebase = self.matched["fileSetName"].astype(str).str.split("_").str[0]
+        filebase = self.matched["fileSetName"].astype(str).str.split("_")
         matched["unique"] = (self.matched["source_id"].astype(str).values + "_"
-                             + filebase.values + "_"
+                             + filebase.str[0].values + "_"
                              + self.matched["grating"].astype(str).values)
 
         matched.drop_duplicates(subset="unique", inplace=True)
@@ -353,7 +376,8 @@ class piratical_pipeline:
             filebase = matched["fileSetName"].str.split("_").str[0].values[i]
             grating = matched["grating"].values[i]
 
-            m1 = (self.all_exp["fileSetName"].str.split("_").str[0] == filebase)
+            m1 = (self.all_exp["fileSetName"].str.split("_").str[0]
+                  == filebase)
             m2 = (self.all_exp["grating"] == grating)
 
             exp = self.all_exp[m1 & m2].drop_duplicates(subset="fileSetName")
@@ -399,13 +423,13 @@ class piratical_pipeline:
 
     def run_pipeline(self):
 
-        self.pull_uncal_files()
+        self.pull_uncal_or_rate_files()
         self.run_l1_pipeline()
         self.run_l2_pipeline()
         self.run_l3_pipeline()
         self.post_pipeline_analysis()
 
-    def pull_uncal_files(self):
+    def pull_uncal_or_rate_files(self):
 
         mask = np.isin(self.all_exp["msa_file_met_id"].str.strip().values,
                        self.matched["msa_file_met_id"].str.strip().values)
@@ -478,7 +502,8 @@ class piratical_pipeline:
 
         for file in self.uncal_files:
 
-            if os.path.exists("rate_files/" + file[:-10] + "rate.fits"):
+            if (os.path.exists("rate_files/" + file[:-10] + "rate.fits")
+                and not self.force_rerun_l1):
                 continue
 
             print(i+1, "of", len(self.uncal_files), file)
@@ -591,10 +616,12 @@ class piratical_pipeline:
 
     def run_l3_pipeline(self):
 
-        # Load up list of level 2b products
+        # Load up list of level 2b products - Not all cal files will have
+        #  been made in the previous step, so find the ones that do exist
         existing_cal_files = glob.glob("cal_files/*_cal.fits")
-        required_cal_files = ["cal_files/" + i[:-10] + "cal.fits" for i in self.uncal_files]
-        cal_files = list(set(required_cal_files) & set(existing_cal_files))
+        parent_cal_files = ["cal_files/" + i[:-10] + "cal.fits"
+                            for i in self.uncal_files]
+        cal_files = list(set(parent_cal_files) & set(existing_cal_files))
 
         # Find unique datasets to run level 3 pipeline on
         sep = pd.Series(cal_files).str.split("_")
@@ -650,10 +677,9 @@ class piratical_pipeline:
                 warnings.simplefilter("ignore")
                 print(i+1, "of", len(asc3_list), asc3_list[i].split("/")[1])
                 result = Spec3Pipeline.call(asc3_list[i],
-                    input_dir="cal_files",
-                    output_dir="s2d_files",
-                    save_results=True,
-                )
+                                            input_dir="cal_files",
+                                            output_dir="s2d_files",
+                                            save_results=True)
 
             # Rename output s2d files and delete junk outputs
             for i in range(len(self.matched)):

@@ -13,8 +13,10 @@ def get_wavs(reduced):
     reducedra, reduceddec, reducedwave = det2sky(x, y)
     return reducedwave[0, :]
 
+
 def model(param, x_vals):
     return param[0]*np.exp(-0.5*(x_vals-param[1])**2/param[2]**2)
+
 
 def chisq(x, args, y_tolerance=2, y_max_width=2):
     x_vals = args[0]
@@ -29,14 +31,15 @@ def chisq(x, args, y_tolerance=2, y_max_width=2):
 
     return np.nansum((mod - y_vals)**2)
 
+
 def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
                        weights_collapsed):
 
     # the range in spec2d we want to keep, all other weights set to 0
     clip = [int(np.round(full_result['x'][1]
-                            - 3*full_result['x'][2])),
+                         - 3*full_result['x'][2])),
             int(np.round(full_result['x'][1]
-                            + 3*full_result['x'][2]))]
+                         + 3*full_result['x'][2]))]
 
     weights = np.zeros(spec2d.shape)
     with warnings.catch_warnings():
@@ -57,7 +60,7 @@ def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
                     weights[:, i] = weights_collapsed
                 else:
                     profile = 10**20*np.nanmedian(spec2d[:, left:right],
-                                                    axis=1)
+                                                  axis=1)
                     profile[profile < 0] = 0.
                     profile[np.isnan(list(profile))] = 0.
                     # remove outside source range
@@ -77,6 +80,7 @@ def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
     spec1d = np.c_[wavs, extr, extr_err]
 
     return spec1d
+
 
 def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
                rolling_width_pix=51):
@@ -99,7 +103,6 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
     x = np.arange(spec2d.shape[0])
 
     # Fit the full profile to get centroids
-
     profile = 10**20*np.nanmedian(spec2d, axis=1)
     profile[profile < 0] = 0.
 
@@ -145,9 +148,9 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
 
     # Fit the 1D extraction profile
     result = minimize(chisq, [1., y_start, 1.],
-                        args=[x, profile, y_start, y_tolerance, y_max_width],
-                        bounds=[(None, None), (y_start-5, y_start+5),
-                                (0, y_max_width)])
+                      args=[x, profile, y_start, y_tolerance, y_max_width],
+                      bounds=[(None, None), (y_start-5, y_start+5),
+                              (0, y_max_width)])
 
     y_mod = model(result["x"], x)
     weights_collapsed = y_mod/np.sum(y_mod)
@@ -168,6 +171,6 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
     spec1d = spec1d[mask, :]
     """
     np.savetxt("x1d_files/" + s2d_file.split('/')[1][:-8] + "x1d.txt",
-                spec1d)
+               spec1d)
 
     return spec1d, result, profile

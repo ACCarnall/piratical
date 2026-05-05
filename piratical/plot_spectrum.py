@@ -29,9 +29,9 @@ def plot_spectrum(s2d_file, spec1d, result, profile):
     profile[np.isnan(profile)] = 0
     ax_profile = plt.subplot(gs[-1, 6])
     ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
-                        orientation='horizontal')
+                      orientation='horizontal')
     ax_profile.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
-                        label="actual extraction centroid")
+                       label="actual extraction centroid")
     ax_profile.set_yticklabels([])
 
     # Plot 1D spectrum
@@ -44,17 +44,17 @@ def plot_spectrum(s2d_file, spec1d, result, profile):
                     color='lightgray', zorder=-2)
 
     ax.set_ylabel("$f_\\lambda\\ /\\ \\mathrm{10^{-19}"
-                    + "\\ erg\\ s^{-1}\\ cm^{-2}\\ \\AA^{-1}}$")
+                  + "\\ erg\\ s^{-1}\\ cm^{-2}\\ \\AA^{-1}}$")
 
     ax.set_xlim(spec1d[0, 0]-(spec1d[-1, 0]-spec1d[0, 0])*0.02,
                 spec1d[-1, 0]+(spec1d[-1, 0]-spec1d[0, 0])*0.02)
 
     mask = ((spec1d[:, 1] < np.nanmedian(spec1d[:, 1])
-                + 1.426*5*median_abs_deviation(spec1d[:, 1],
+             + 1.426*5*median_abs_deviation(spec1d[:, 1],
                                             nan_policy="omit"))
             & (spec1d[:, 1] > np.nanmedian(spec1d[:, 1])
-                - 1.426*5*median_abs_deviation(spec1d[:, 1],
-                                                nan_policy="omit")))
+               - 1.426*5*median_abs_deviation(spec1d[:, 1],
+                                              nan_policy="omit")))
 
     ymax = 1.2*10**19*np.nanmax(spec1d[mask, 1])
 
@@ -65,13 +65,13 @@ def plot_spectrum(s2d_file, spec1d, result, profile):
     # 2D plot panel
     ax2 = plt.subplot(gs[-1, :6])
     vmin = -1.426*median_abs_deviation(spec2d.flatten(),
-                                        nan_policy="omit")
+                                       nan_policy="omit")
     vmax = 1.426*3*median_abs_deviation(spec2d.flatten(),
                                         nan_policy="omit")
     ax2.pcolor(np.tile(wavs, (spec2d.shape[0], 1)),
-                np.tile(np.arange(spec2d.shape[0]),
-                        (spec2d.shape[1], 1)).T, spec2d,
-                vmin=vmin, vmax=vmax, cmap='hot')
+               np.tile(np.arange(spec2d.shape[0]),
+               (spec2d.shape[1], 1)).T, spec2d,
+               vmin=vmin, vmax=vmax, cmap='hot')
 
     ax2.set_xlabel("Wavelength / \\AA")
     ax2.set_xlim(ax.get_xlim())
