@@ -580,12 +580,10 @@ class piratical_pipeline:
                 except jwst.assign_wcs.util.NoDataOnDetectorError:
                     pass
 
-                # remove s2d and x1d files from the cal_files directory
-                output_name = json.load(open(asc2_list[i], 'r'))["products"][0]["name"]
-                if os.path.isfile(f"cal_files/{output_name}_s2d.fits"):
-                    os.system(f"rm cal_files/{output_name}_s2d.fits")
-                if os.path.isfile(f"cal_files/{output_name}_x1d.fits"):
-                    os.system(f"rm cal_files/{output_name}_x1d.fits")
+        # remove s2d and x1d files from the cal_files directory
+        for f in self.uncal_files:
+            os.system(f"rm cal_files/{f[:-10]}s2d.fits")
+            os.system(f"rm cal_files/{f[:-10]}x1d.fits")
 
     def run_l3_pipeline(self):
 
