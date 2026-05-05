@@ -8,6 +8,7 @@ import datetime
 import warnings
 import matplotlib.pyplot as plt
 import matplotlib as mpl
+import json
 
 from scipy.stats import median_abs_deviation
 from scipy.optimize import minimize
@@ -579,6 +580,13 @@ class piratical_pipeline:
                     result = spec2.run(asc2_list_to_run[i])
                 except jwst.assign_wcs.util.NoDataOnDetectorError:
                     pass
+
+                # remove s2d and x1d files from the cal_files directory
+                output_name = json.load(open(asc2_list_to_run[i], 'r'))["products"][0]["name"]
+                if os.path.isfile(f"cal_files/{output_name}_s2d.fits"):
+                    os.system(f"rm cal_files/{output_name}_s2d.fits")
+                if os.path.isfile(f"cal_files/{output_name}_x1d.fits"):
+                    os.system(f"rm cal_files/{output_name}_x1d.fits")
 
     def run_l3_pipeline(self):
 
