@@ -10,7 +10,7 @@ with open(path.join(here, 'README.rst'), encoding='utf-8') as f:
 setup(
     name='piratical',
 
-    version='0.2.0',
+    version='0.3.0',
 
     description='Plunder spectra from the JWST NIRSpec archive',
 

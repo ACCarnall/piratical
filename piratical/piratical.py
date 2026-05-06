@@ -496,7 +496,9 @@ class piratical_pipeline:
 
         print("\nPiratical: running level 1 pipeline...\n")
 
-        for file in self.uncal_files:
+        for i in range(len(self.uncal_files)):
+
+            file = self.uncal_files[i]
 
             if (os.path.exists("rate_files/" + file[:-10] + "rate.fits")
                 and not self.force_rerun_l1):
