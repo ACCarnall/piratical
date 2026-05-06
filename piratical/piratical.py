@@ -24,6 +24,7 @@ from .extract_1d import extract_1d
 
 # disable INFO level pipeline logs to be printed
 log.disable(log.INFO)
+log.basicConfig(level=50)
 
 
 class piratical_pipeline:
@@ -152,11 +153,6 @@ class piratical_pipeline:
         print("\nPiratical: querying MAST for all NIRSpec exposures...")
 
         # Controls what's printed to terminal whilst the query is running
-        fmt_str = "%(module)s.%(funcName)s : %(levelname)s : %(message)s"
-        log.basicConfig(level=log.INFO,
-                        handlers=[log.StreamHandler(),
-                                  log.FileHandler('/tmp/mastquery.log')],
-                        format=fmt_str)
 
         # Set up query params
         filters = []
@@ -692,17 +688,14 @@ class piratical_pipeline:
                               + "_s2d.fits")
 
                 if len(f) == 1:
-                    os.system("mv " + f[0] + " s2d_files/"
-                              + self.matched["ID_1"].iloc[i].astype(str) + "_"
-                              + self.matched["grating"].iloc[i] + "_"
-                              + filebase + "_s2d.fits")
+                    s2d_name = (self.matched["ID_1"].iloc[i].astype(str) + "_"
+                                + self.matched["grating"].iloc[i] + "_"
+                                + filebase + "_s2d.fits")
+
+                    os.system("mv " + f[0] + " s2d_files/" + s2d_name)
 
                     # append to the list of reduced s2d files
-                    self.l3_output_s2d_files.append(
-                        self.matched["ID_1"].iloc[i].astype(str) + "_"
-                        + self.matched["grating"].iloc[i] + "_"
-                        + filebase + "_s2d.fits"
-                        )
+                    self.l3_output_s2d_files.append(s2d_name)
 
             os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                       + " s2d_files/*cal.fits")
@@ -710,10 +703,23 @@ class piratical_pipeline:
     def post_pipeline_analysis(self):
         # load list of s2d products
         existing_s2d_files = glob.glob("s2d_files/*_s2d.fits")
-        required_s2d_files = ["s2d_files/"+i for i in self.l3_output_s2d_files]
-        s2d_file_list = list(set(required_s2d_files) & set(existing_s2d_files))
+
+        if not hasattr(self, "l3_output_s2d_files"):
+            print("\nPiratical: L3 pipeline not run, so redoing 1D extraction"
+                  + " and plotting for all files in s2d_files directory.\n")
+            s2d_file_list = existing_s2d_files
+
+        else:
+            parent_s2d_files = ["s2d_files/" + file for file in
+                                self.l3_output_s2d_files]
+            s2d_file_list = list(set(parent_s2d_files)
+                                 & set(existing_s2d_files))
+
+        print("\nPiratical: extracting 1D spectra and making plots...\n")
 
         for s2d_file in s2d_file_list:
 
-            self.spec1d, self.result, self.profile = extract_1d(s2d_file)
-            plot_spectrum(s2d_file, self.spec1d, self.result, self.profile)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.spec1d, self.result, self.profile = extract_1d(s2d_file)
+                plot_spectrum(s2d_file, self.spec1d, self.result, self.profile)
