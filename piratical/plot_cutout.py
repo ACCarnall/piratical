@@ -32,10 +32,15 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
                      cat["DEC_1"].values[0]*u.degree)
 
     mos = fits.open(mos_file)
-    wcs = WCS(mos[0].header)
+    if mos[0].data is None:
+        ext = 1
+    else:
+        ext = 0
 
-    cut = Cutout2D(mos[0].data, coord, size*u.arcsec, wcs=wcs)
+    wcs = WCS(mos[ext].header)
+    cut = Cutout2D(mos[ext].data, coord, size*u.arcsec, wcs=wcs)
     wcs = cut.wcs
+
     ax.imshow(cut.data, cmap="binary_r",
               norm=Normalize(vmin=np.percentile(cut.data, 5),
                              vmax=np.percentile(cut.data, 98)), zorder=1)

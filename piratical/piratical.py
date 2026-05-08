@@ -615,7 +615,7 @@ class piratical_pipeline:
                 s_mask = (msam[2].data["slitlet_id"] == slit_id)
                 if np.all(msam[2].data["primary_source"][s_mask] == "N"):
                     p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
-                                     self.matched["id_msam_msafile"].values)
+                                     self.matched["id_msam_msafile"].values[0])
                     msam[2].data["primary_source"][s_mask] = np.where(p_mask,
                                                                       "Y", "N")
 
