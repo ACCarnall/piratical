@@ -54,6 +54,11 @@ class piratical_pipeline:
         Defaults to all, but can be set to a list of gratings, e.g.,
         ["PRISM", "G140M"] - note the required use of capital letters.
 
+    programs : list or "all", optional
+        Can be used to restrict which JWST programs to pull data for.
+        Defaults to all, but can be set to a list of program numbers, e.g.,
+        ["3543", "4233"].
+
     match_radius : float, optional
         Radius within which to match input catalogue sources to NIRSpec
         sources in arcseconds. Default value is 0.2 arcsec.
@@ -65,6 +70,11 @@ class piratical_pipeline:
         Path to background image to use for cutouts if make_cutouts=True.
         Must be defined if make_cutouts=True. Should be a FITS mosaic
         with the image in the first (zero index) HDU extension.
+
+    cutout_programs : list or "all", optional
+        Option to restrict which programs to make cutouts for if make_cutouts=True.
+        Defaults to all, but can be set to a list of program numbers, e.g.,
+        ["3543", "4233"].
 
     force_rerun_l1 : bool, optional
         Do not use any existing level 2a products (rate files), always
@@ -85,17 +95,19 @@ class piratical_pipeline:
     """
 
     def __init__(self, catalogue_name, force_mast_update=False,
-                 skip_l1_pipeline=False, gratings="all", match_radius=0.2,
-                 make_cutouts=False, cutout_bg_path=None, force_rerun_l1=False,
+                 skip_l1_pipeline=False, gratings="all", programs="all", match_radius=0.2,
+                 make_cutouts=False, cutout_bg_path=None, cutout_programs="all", force_rerun_l1=False,
                  force_rerun_l2=True, force_rerun_l3=True):
 
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.catalogue_name = catalogue_name
         self.gratings = gratings
+        self.programs = programs
         self.match_radius = match_radius
         self.make_cutouts = make_cutouts
         self.cutout_bg_path = cutout_bg_path
+        self.cutout_programs = cutout_programs
         self.force_rerun_l1 = force_rerun_l1
         self.force_rerun_l2 = force_rerun_l2
         self.force_rerun_l3 = force_rerun_l3
@@ -348,6 +360,15 @@ class piratical_pipeline:
             else:
                 raise Exception("No observations found for the desired "
                                 + f"grating(s): {self.gratings}")
+            
+        if self.programs != "all":
+            program_mask = np.isin(matched["program"].astype('str'),
+                                   self.programs)
+            if np.any(program_mask):
+                matched = matched.groupby(program_mask).get_group(True)
+            else:
+                raise Exception("No observations found for the desired "
+                                + f"program(s): {self.programs}")
 
         self.matched = matched
         for col in self.matched.columns:
@@ -399,6 +420,7 @@ class piratical_pipeline:
             if not os.path.exists("cutouts"):
                 os.mkdir("cutouts")
 
+
             for ID in object_list:
                 id_mask = (self.matched["ID_1"] == ID)
 
@@ -406,6 +428,16 @@ class piratical_pipeline:
                     obj_matched = self.matched.groupby(id_mask).get_group(True)
                 except KeyError:
                     continue
+
+                if self.cutout_programs != "all":
+                    program_mask = np.isin(obj_matched["program"].astype('str'),
+                                           self.cutout_programs)
+                    if np.any(program_mask):
+                        obj_matched = obj_matched.groupby(program_mask).get_group(True)
+                    else:
+                        print(f"No observations found for object {ID} in the desired "
+                                + f"program(s): {self.cutout_programs}, skipping cutout.")
+                        continue
 
                 msa_paths = obj_matched["msa_file"].tolist()
                 msa_paths = ["msa_files/" + path for path in msa_paths]
@@ -496,9 +528,7 @@ class piratical_pipeline:
 
         print("\nPiratical: running level 1 pipeline...\n")
 
-        for i in range(len(self.uncal_files)):
-
-            file = self.uncal_files[i]
+        for file in self.uncal_files:
 
             if (os.path.exists("rate_files/" + file[:-10] + "rate.fits")
                 and not self.force_rerun_l1):
