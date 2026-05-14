@@ -403,6 +403,7 @@ class piratical_pipeline:
         matched.loc[virtual_mask, "source_id"] += 1000000
 
         self.matched = matched
+
         for col in self.matched.columns:
             if self.matched[col].dtype == "object":
                 self.matched[col] = self.matched[col].str.decode("utf-8")
@@ -415,7 +416,6 @@ class piratical_pipeline:
                              + self.matched["grating"].astype(str).values)
 
         matched.drop_duplicates(subset="unique", inplace=True)
-
         out_cat_name = (self.catalogue_name.replace(".fits", "")
                         + "_nirspec_observations.fits")
 
@@ -443,7 +443,6 @@ class piratical_pipeline:
         # Get rid of duplicate rows when multiple msa file sources match
         # the same input catalogue source in the same set of exposures
         matched.drop_duplicates(["ID_1", "grating", "filebase"], inplace=True)
-
         matched.drop(columns=cols_to_remove, inplace=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
@@ -596,8 +595,8 @@ class piratical_pipeline:
         for i in range(len(msa_files)):
 
             # Chop the msa files down to just the slitlets we want
-            msam = fits.open("uncal_files/" + msa_files[i])
-            shut = Table.read("uncal_files/" + msa_files[i], hdu=2)
+            msam = fits.open("msa_files/" + msa_files[i])
+            shut = Table.read("msa_files/" + msa_files[i], hdu=2)
             shut_pd = shut.to_pandas()
 
             unique = (shut_pd["source_id"].astype(str).values
@@ -651,16 +650,16 @@ class piratical_pipeline:
                     good_id = source_ids[np.argmax(p_mask)]
 
                     p_mask2 = (source_ids == good_id)
-                    for j in range(np.max(dpi)):
-                        dpi_mask = (dpi == j+1)
+                    for j in np.unique(dpi):
+                        dpi_mask = (dpi == j)
                         if not np.any(p_mask2 & dpi_mask):
                             source_id_slice = msam[2].data["source_id"][s_mask]
                             source_id_slice[np.argmax(dpi_mask)] = good_id
                             msam[2].data["source_id"][s_mask] = source_id_slice
 
-                            primary_slice = msam[2].data["primary_source"][s_mask]
-                            primary_slice[np.argmax(dpi_mask)] = "Y"
-                            msam[2].data["primary_source"][s_mask] = primary_slice
+                            prim_slice = msam[2].data["primary_source"][s_mask]
+                            prim_slice[np.argmax(dpi_mask)] = "Y"
+                            msam[2].data["primary_source"][s_mask] = prim_slice
 
                             bg_slice = msam[2].data["background"][s_mask]
                             bg_slice[np.argmax(dpi_mask)] = "N"
