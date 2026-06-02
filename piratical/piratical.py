@@ -488,13 +488,13 @@ class piratical_pipeline:
               + "has been saved to", out_cat_name, "To download and reduce "
               + "the corresponding data, execute the run_pipeline() method.\n")
 
-    def run_pipeline(self):
+    def run_pipeline(self, pull_files:bool=True, run_l1:bool=True, run_l2:bool=True, run_l3:bool=True, run_post_pipeline:bool=True):
 
-        self.pull_uncal_or_rate_files()
-        self.run_l1_pipeline()
-        self.run_l2_pipeline()
-        self.run_l3_pipeline()
-        self.post_pipeline_analysis()
+        if pull_files: self.pull_uncal_or_rate_files()
+        if run_l1: self.run_l1_pipeline()
+        if run_l2: self.run_l2_pipeline()
+        if run_l3: self.run_l3_pipeline()
+        if run_post_pipeline: self.post_pipeline_analysis()
 
     def pull_uncal_or_rate_files(self):
 
@@ -759,19 +759,19 @@ class piratical_pipeline:
                                    output_dir="s2d_files", save_results=True)
 
             # Rename output s2d files and delete junk outputs
-            for i in range(len(self.matched)):
+            for k in range(len(self.matched)):
 
-                filebase = self.matched["fileSetName"].values[i].split("_")[0]
+                filebase = self.matched["fileSetName"].values[k].split("_")[0]
 
                 f = glob.glob("s2d_files/" + filebase + "_"
-                              + self.matched["grating"].iloc[i] + "*"
-                              + self.matched["source_id"].iloc[i].astype(str)
+                              + self.matched["grating"].iloc[k] + "*"
+                              + self.matched["source_id"].iloc[k].astype(str)
                               + "_s2d.fits")
 
                 if len(f) == 1:
                     s2d_name = ("s2d_files/"
-                                + self.matched["ID_1"].iloc[i].astype(str)
-                                + "_" + self.matched["grating"].iloc[i] + "_"
+                                + self.matched["ID_1"].iloc[k].astype(str)
+                                + "_" + self.matched["grating"].iloc[k] + "_"
                                 + filebase + "_s2d.fits")
 
                     if os.path.exists(s2d_name):
