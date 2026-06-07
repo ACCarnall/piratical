@@ -26,8 +26,8 @@ setup(
 
     include_package_data=True,
 
-    install_requires=["numpy<=2.2", "pandas", "astropy", "matplotlib>=2.2.2",
-                      "scipy", "mastquery", "jwst<=1.20.2"],
+    install_requires=["numpy", "pandas", "astropy", "matplotlib",
+                      "scipy", "mastquery", "jwst"],
 
     project_urls={
         "GitHub": "https://github.com/ACCarnall/piratical_pipeline"
