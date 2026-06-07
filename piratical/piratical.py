@@ -769,8 +769,9 @@ class piratical_pipeline:
                               + "_s2d.fits")
 
                 if len(f) == 1:
+
                     s2d_name = ("s2d_files/"
-                                + self.matched["ID_1"].iloc[k].astype(str)
+                                + (self.matched["ID_1"].iloc[k] if isinstance(self.matched["ID_1"].iloc[k], str) else self.matched["ID_1"].iloc[k].astype(str))
                                 + "_" + self.matched["grating"].iloc[k] + "_"
                                 + filebase + "_s2d.fits")
 
