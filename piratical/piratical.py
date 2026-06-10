@@ -436,9 +436,8 @@ class piratical_pipeline:
 
         matched["exptime"] = exptimes
         matched["filebase"] = matched["fileSetName"].str.split("_").str[0]
-        cols_to_remove = ["msametfl", "msa_file_met_id", "asntable", "unique",
-                          "msa_metadata_id", "msa_file", "fileSetName",
-                          "source_id"]
+        cols_to_remove = ["msametfl", "asntable", "unique", #"msa_file_met_id",
+                          "msa_metadata_id", "msa_file", "fileSetName"] #, "source_id"]
 
         # Get rid of duplicate rows when multiple msa file sources match
         # the same input catalogue source in the same set of exposures
@@ -456,7 +455,6 @@ class piratical_pipeline:
 
             if not os.path.exists("cutouts"):
                 os.mkdir("cutouts")
-
 
             for ID in object_list:
                 id_mask = (self.matched["ID_1"] == ID)
@@ -599,6 +597,10 @@ class piratical_pipeline:
             shut = Table.read("msa_files/" + msa_files[i], hdu=2)
             shut_pd = shut.to_pandas()
 
+            virtual_mask = (shut_pd["source_id"] < 0)
+            shut_pd["source_id"] = np.abs(shut_pd["source_id"])
+            shut_pd.loc[virtual_mask, "source_id"] += 1000000
+
             unique = (shut_pd["source_id"].astype(str).values
                       + "_" + shut_pd["msa_metadata_id"].astype(str).values
                       + "_" + msa_files[i])
@@ -625,46 +627,84 @@ class piratical_pipeline:
             msam[2].data["source_id"] = np.abs(msam[2].data["source_id"])
             msam[2].data["source_id"][virtual_mask] += 1000000
 
-            # Some slits have no primary source assigned in the MSA metadata
-            # This bit assigns the shutter containing the source from the
-            # input catalogue as primary - controls how output files get named
-            # Some slits have multiple matched sources in, so just picks one
+            # This bit of code sets the primary sources in the msa metafile
+            # which controls output file names
+            #if msa_files[i] == "jw04233001001_01_msa.fits":
+            #    test = True
+            #else:
+            #    test = False
+
             for slit_id in slit_ids:
+                # Mask for this slit
                 s_mask = (msam[2].data["slitlet_id"] == slit_id)
-                if np.all(msam[2].data["primary_source"][s_mask] == "N"):
-                    source_ids = msam[2].data["source_id"][s_mask]
-                    p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
+                msametid = msam[2].data["msa_metadata_id"]
+
+                for metid in np.unique(msametid):
+                    s_mask = (msam[2].data["slitlet_id"] == slit_id)
+
+                    #if test:
+                    #    print(metid)
+
+                    # Mask for this msa meta id within this slit
+                    s_mask = s_mask & (msametid == metid)
+
+                    g_mask = np.isin(msam[2].data["id_msam_msafile"],
                                      self.matched["id_msam_msafile"].values)
-                    good_id = source_ids[np.argmax(p_mask)]
-                    p_mask2 = (source_ids == good_id)
-                    msam[2].data["primary_source"][s_mask] = np.where(p_mask2,
-                                                                      "Y", "N")
+                    g_mask = g_mask & s_mask
+                    good_id = msam[2].data["source_id"][np.argmax(g_mask)]
 
-                # Check that each dither has a primary source, add one if not
-                dpi = msam[2].data["dither_point_index"][s_mask]
-                primary_mask = (msam[2].data["primary_source"][s_mask] == "Y")
-                if np.sum(primary_mask) < np.max(dpi):
-                    source_ids = msam[2].data["source_id"][s_mask]
-                    p_mask = np.isin(msam[2].data["id_msam_msafile"][s_mask],
-                                     self.matched["id_msam_msafile"].values)
-                    good_id = source_ids[np.argmax(p_mask)]
+                    dpi = msam[2].data["dither_point_index"]
 
-                    p_mask2 = (source_ids == good_id)
-                    for j in np.unique(dpi):
-                        dpi_mask = (dpi == j)
-                        if not np.any(p_mask2 & dpi_mask):
-                            source_id_slice = msam[2].data["source_id"][s_mask]
-                            source_id_slice[np.argmax(dpi_mask)] = good_id
-                            msam[2].data["source_id"][s_mask] = source_id_slice
+                    for d in np.unique(dpi):
 
-                            prim_slice = msam[2].data["primary_source"][s_mask]
-                            prim_slice[np.argmax(dpi_mask)] = "Y"
-                            msam[2].data["primary_source"][s_mask] = prim_slice
+                        # Mask for this dither point index within this slit
+                        d_mask = (dpi == d) & s_mask
 
-                            bg_slice = msam[2].data["background"][s_mask]
-                            bg_slice[np.argmax(dpi_mask)] = "N"
-                            msam[2].data["background"][s_mask] = bg_slice
+                        if np.sum(d_mask) == 0:
+                            continue
 
+                        p_mask = (msam[2].data["primary_source"] == "Y")
+                        p_mask = p_mask & d_mask
+
+                        source_ids = msam[2].data["source_id"]
+                        g_mask = (source_ids == good_id)
+                        g_mask = g_mask & d_mask
+
+                        #if test:
+                        #    print(metid, d)
+                        #    print(good_id)
+                        #    print(np.c_[source_ids[d_mask],msam[2].data["primary_source"][d_mask], msam[2].data["background"][d_mask]])
+
+                        if np.all(g_mask == p_mask):
+                            continue
+
+                        else:
+                            msam[2].data["source_id"][p_mask] = good_id
+
+                        """
+                        # (specifically for RUBIES?) If more than one shutter
+                        # is labelled with good_id, pick the one with a value
+                        # for estimated_source_in_shutter_x
+                        if np.sum(g_mask[d_mask]) > 1:
+                            g_mask_best = np.argmax(g_mask & d_mask & (msam[2].data["estimated_source_in_shutter_x"] > 0))
+                            print(g_mask_best)
+                            g_mask = np.zeros_like(g_mask).astype(bool)
+                            g_mask[g_mask_best] = True
+
+                        if test:
+                            print(g_mask[d_mask])
+
+                        # Swap the primary source to the one with good_id
+                        msam[2].data["primary_source"][d_mask & g_mask] = "Y"
+                        msam[2].data["primary_source"][d_mask & ~g_mask] = "N"
+                        #msam[2].data["background"][d_mask & g_mask] = "N"
+                        #msam[2].data["background"][d_mask & ~g_mask] = "Y"
+
+                        if test:
+                            print(metid, d)
+                            print(good_id)
+                            print(np.c_[source_ids[d_mask], msam[2].data["primary_source"][d_mask], msam[2].data["background"][d_mask]])
+                        """
             msam.writeto("rate_files/" + msa_files[i], overwrite=True)
 
         print("\nPiratical: running level 2 pipeline...\n")
@@ -693,7 +733,10 @@ class piratical_pipeline:
             if os.path.isfile(f"cal_files/{f[:-10]}x1d.fits"):
                 os.system(f"rm cal_files/{f[:-10]}x1d.fits")
 
-    def run_l3_pipeline(self):
+    def run_l3_pipeline(self, delete_existing_outputs=True):
+
+        if delete_existing_outputs:
+            os.system("rm -r s2d_files/* x1d_files/* plots/*")
 
         # Load up list of level 2b products - Not all cal files will have
         #  been made in the previous step, so find the ones that do exist
@@ -800,6 +843,7 @@ class piratical_pipeline:
                       + " s2d_files/*cal.fits")
 
     def post_pipeline_analysis(self):
+
         # load list of s2d products
         existing_s2d_files = glob.glob("s2d_files/*_s2d*.fits")
 
