@@ -174,6 +174,8 @@ class piratical_pipeline:
         self.req_msa_files = list(dict.fromkeys(self.req_msa_files))
         self.req_l2_asn_files = list(dict.fromkeys(self.req_l2_asn_files))
 
+        self.cut_down_msa_files()
+
     def get_all_exposures(self):
 
         # Don't remake the nirspec exposures catalogue if it exists
@@ -197,18 +199,6 @@ class piratical_pipeline:
         filters = []
         filters += jwst_mq.make_query_filter('productLevel', values=['2b'])
         filters += jwst_mq.make_query_filter('exp_type', text='NRS_MSASPEC')
-
-        # Extra example filters
-        """
-        # Just guided exposures
-        filters += jwst_mq.make_query_filter('pcs_mode', values=['FINEGUIDE'])
-
-        filters += jwst_mq.make_program_filter([3543])
-        filters += jwst_mq.make_query_filter('filename',
-                                             text='%_[cr]a%[le].fits')
-        filters += jwst_mq.make_query_filter('expstart',
-                                             range=[59744.5, 59764.5])
-        """
 
         # Run query with mastquery
         res = jwst_mq.query_all_jwst(filters=filters, columns='*').to_pandas()
@@ -411,11 +401,13 @@ class piratical_pipeline:
         matched = matched.copy()
         # Make catalogue to save for user detailing each s2d file to be made
         filebase = self.matched["fileSetName"].astype(str).str.split("_")
+
         matched["unique"] = (self.matched["source_id"].astype(str).values
                              + "_" + filebase.str[0].values + "_"
                              + self.matched["grating"].astype(str).values)
 
         matched.drop_duplicates(subset="unique", inplace=True)
+
         out_cat_name = (self.catalogue_name.replace(".fits", "")
                         + "_nirspec_observations.fits")
 
@@ -436,12 +428,15 @@ class piratical_pipeline:
 
         matched["exptime"] = exptimes
         matched["filebase"] = matched["fileSetName"].str.split("_").str[0]
-        cols_to_remove = ["msametfl", "asntable", "unique", #"msa_file_met_id",
-                          "msa_metadata_id", "msa_file", "fileSetName"] #, "source_id"]
+        cols_to_remove = ["msametfl", "asntable", "unique", "msa_file_met_id",
+                          "msa_metadata_id", "msa_file", "fileSetName",
+                          "source_id"]
 
         # Get rid of duplicate rows when multiple msa file sources match
         # the same input catalogue source in the same set of exposures
+
         matched.drop_duplicates(["ID_1", "grating", "filebase"], inplace=True)
+
         matched.drop(columns=cols_to_remove, inplace=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
@@ -472,8 +467,8 @@ class piratical_pipeline:
                         obj_match = obj_group.get_group(True)
                     else:
                         print(f"No observations found for object {ID} in the "
-                               + f"desired program(s): {self.cutout_programs},"
-                               + " skipping cutout.")
+                              + f"desired program(s): {self.cutout_programs},"
+                              + " skipping cutout.")
                         continue
 
                 msa_paths = obj_match["msa_file"].tolist()
@@ -486,13 +481,102 @@ class piratical_pipeline:
               + "has been saved to", out_cat_name, "To download and reduce "
               + "the corresponding data, execute the run_pipeline() method.\n")
 
-    def run_pipeline(self, pull_files:bool=True, run_l1:bool=True, run_l2:bool=True, run_l3:bool=True, run_post_pipeline:bool=True):
+    def cut_down_msa_files(self):
+        """ Removes unnecessary slits from MSA files and copies them over to
+        the rate_files directory. Also generates the slit_cat which gives the
+        input catalogue ID corresponding to each slit in the MSA files. """
 
-        if pull_files: self.pull_uncal_or_rate_files()
-        if run_l1: self.run_l1_pipeline()
-        if run_l2: self.run_l2_pipeline()
-        if run_l3: self.run_l3_pipeline()
-        if run_post_pipeline: self.post_pipeline_analysis()
+        msa_files = self.req_msa_files
+
+        input_ids = []
+        input_msa_files = []
+        input_msa_meta_ids = []
+        input_slit_ids = []
+
+        for i in range(len(msa_files)):
+
+            # Chop the msa files down to just the slitlets we want
+            msam = fits.open("msa_files/" + msa_files[i])
+            shut = Table.read("msa_files/" + msa_files[i], hdu=2)
+            shut_pd = shut.to_pandas()
+
+            virtual_mask = (shut_pd["source_id"] < 0)
+            shut_pd["source_id"] = np.abs(shut_pd["source_id"])
+            shut_pd.loc[virtual_mask, "source_id"] += 1000000
+
+            unique = (shut_pd["source_id"].astype(str).values
+                      + "_" + shut_pd["msa_metadata_id"].astype(str).values
+                      + "_" + msa_files[i])
+            newcol = fits.Column(name="id_msam_msafile", format="200A",
+                                 array=(unique))
+
+            msam[2] = fits.BinTableHDU.from_columns(newcol + msam[2].columns,
+                                                    name="SHUTTER_INFO")
+
+            unique = (self.matched["source_id"].astype(str).values + "_"
+                      + self.matched["msa_metadata_id"].astype(str).values
+                      + "_" + self.matched["msametfl"].values)
+            self.matched["id_msam_msafile"] = unique
+
+            mask = np.isin(msam[2].data["id_msam_msafile"],
+                           self.matched["id_msam_msafile"].values)
+
+            slit_ids = np.unique(msam[2].data["slitlet_id"][mask])
+            mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
+            msam[2].data = msam[2].data[mask2]
+
+            # Fix virtual object IDs
+            virtual_mask = (msam[2].data["source_id"] < 0)
+            msam[2].data["source_id"] = np.abs(msam[2].data["source_id"])
+            msam[2].data["source_id"][virtual_mask] += 1000000
+
+            for slit_id in slit_ids:
+                # Mask for this slit
+                s_mask = (msam[2].data["slitlet_id"] == slit_id)
+                msametid = msam[2].data["msa_metadata_id"]
+
+                for metid in np.unique(msametid):
+                    s_mask = (msam[2].data["slitlet_id"] == slit_id)
+
+                    # Mask for this msa meta id within this slit
+                    s_mask = s_mask & (msametid == metid)
+
+                    g_mask = np.isin(self.matched["id_msam_msafile"].values,
+                                     msam[2].data["id_msam_msafile"][s_mask])
+
+                    in_ids = np.unique(self.matched["ID_1"].values[g_mask])
+
+                    for j in range(len(in_ids)):
+                        input_ids.append(in_ids[j])
+                        input_msa_files.append(msa_files[i])
+                        input_msa_meta_ids.append(metid)
+                        input_slit_ids.append(slit_id)
+
+            msam.writeto("rate_files/" + msa_files[i], overwrite=True)
+
+        self.slit_cat = pd.DataFrame({"id": input_ids,
+                                      "msa_file": input_msa_files,
+                                      "msa_meta_id": input_msa_meta_ids,
+                                      "slit_id": input_slit_ids})
+
+        self.slit_cat.index = (self.slit_cat["slit_id"].astype(str) + "_"
+                               + self.slit_cat["msa_meta_id"].astype(str)
+                               + "_" + self.slit_cat["msa_file"].astype(str))
+        self.slit_cat["ind"] = self.slit_cat.index.values
+
+    def run_pipeline(self, pull_files=True, run_l1=True, run_l2=True,
+                     run_l3=True, run_post_pipeline=True):
+
+        if pull_files:
+            self.pull_uncal_or_rate_files()
+        if run_l1:
+            self.run_l1_pipeline()
+        if run_l2:
+            self.run_l2_pipeline()
+        if run_l3:
+            self.run_l3_pipeline()
+        if run_post_pipeline:
+            self.post_pipeline_analysis()
 
     def pull_uncal_or_rate_files(self):
 
@@ -588,125 +672,6 @@ class piratical_pipeline:
                       + " https://mast.stsci.edu/api/v0.1/Download/file"
                       + "?uri=mast:JWST/product/" + l2_asn_file)
 
-        msa_files = self.req_msa_files
-
-        for i in range(len(msa_files)):
-
-            # Chop the msa files down to just the slitlets we want
-            msam = fits.open("msa_files/" + msa_files[i])
-            shut = Table.read("msa_files/" + msa_files[i], hdu=2)
-            shut_pd = shut.to_pandas()
-
-            virtual_mask = (shut_pd["source_id"] < 0)
-            shut_pd["source_id"] = np.abs(shut_pd["source_id"])
-            shut_pd.loc[virtual_mask, "source_id"] += 1000000
-
-            unique = (shut_pd["source_id"].astype(str).values
-                      + "_" + shut_pd["msa_metadata_id"].astype(str).values
-                      + "_" + msa_files[i])
-            newcol = fits.Column(name="id_msam_msafile", format="50A",
-                                 array=(unique))
-
-            msam[2] = fits.BinTableHDU.from_columns(newcol + msam[2].columns,
-                                                    name="SHUTTER_INFO")
-
-            unique = (self.matched["source_id"].astype(str).values + "_"
-                      + self.matched["msa_metadata_id"].astype(str).values
-                      + "_" + self.matched["msametfl"].values)
-            self.matched["id_msam_msafile"] = unique
-
-            mask = np.isin(msam[2].data["id_msam_msafile"],
-                           self.matched["id_msam_msafile"].values)
-
-            slit_ids = np.unique(msam[2].data["slitlet_id"][mask])
-            mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
-            msam[2].data = msam[2].data[mask2]
-
-            # Fix virtual object IDs
-            virtual_mask = (msam[2].data["source_id"] < 0)
-            msam[2].data["source_id"] = np.abs(msam[2].data["source_id"])
-            msam[2].data["source_id"][virtual_mask] += 1000000
-
-            # This bit of code sets the primary sources in the msa metafile
-            # which controls output file names
-            #if msa_files[i] == "jw04233001001_01_msa.fits":
-            #    test = True
-            #else:
-            #    test = False
-
-            for slit_id in slit_ids:
-                # Mask for this slit
-                s_mask = (msam[2].data["slitlet_id"] == slit_id)
-                msametid = msam[2].data["msa_metadata_id"]
-
-                for metid in np.unique(msametid):
-                    s_mask = (msam[2].data["slitlet_id"] == slit_id)
-
-                    #if test:
-                    #    print(metid)
-
-                    # Mask for this msa meta id within this slit
-                    s_mask = s_mask & (msametid == metid)
-
-                    g_mask = np.isin(msam[2].data["id_msam_msafile"],
-                                     self.matched["id_msam_msafile"].values)
-                    g_mask = g_mask & s_mask
-                    good_id = msam[2].data["source_id"][np.argmax(g_mask)]
-
-                    dpi = msam[2].data["dither_point_index"]
-
-                    for d in np.unique(dpi):
-
-                        # Mask for this dither point index within this slit
-                        d_mask = (dpi == d) & s_mask
-
-                        if np.sum(d_mask) == 0:
-                            continue
-
-                        p_mask = (msam[2].data["primary_source"] == "Y")
-                        p_mask = p_mask & d_mask
-
-                        source_ids = msam[2].data["source_id"]
-                        g_mask = (source_ids == good_id)
-                        g_mask = g_mask & d_mask
-
-                        #if test:
-                        #    print(metid, d)
-                        #    print(good_id)
-                        #    print(np.c_[source_ids[d_mask],msam[2].data["primary_source"][d_mask], msam[2].data["background"][d_mask]])
-
-                        if np.all(g_mask == p_mask):
-                            continue
-
-                        else:
-                            msam[2].data["source_id"][p_mask] = good_id
-
-                        """
-                        # (specifically for RUBIES?) If more than one shutter
-                        # is labelled with good_id, pick the one with a value
-                        # for estimated_source_in_shutter_x
-                        if np.sum(g_mask[d_mask]) > 1:
-                            g_mask_best = np.argmax(g_mask & d_mask & (msam[2].data["estimated_source_in_shutter_x"] > 0))
-                            print(g_mask_best)
-                            g_mask = np.zeros_like(g_mask).astype(bool)
-                            g_mask[g_mask_best] = True
-
-                        if test:
-                            print(g_mask[d_mask])
-
-                        # Swap the primary source to the one with good_id
-                        msam[2].data["primary_source"][d_mask & g_mask] = "Y"
-                        msam[2].data["primary_source"][d_mask & ~g_mask] = "N"
-                        #msam[2].data["background"][d_mask & g_mask] = "N"
-                        #msam[2].data["background"][d_mask & ~g_mask] = "Y"
-
-                        if test:
-                            print(metid, d)
-                            print(good_id)
-                            print(np.c_[source_ids[d_mask], msam[2].data["primary_source"][d_mask], msam[2].data["background"][d_mask]])
-                        """
-            msam.writeto("rate_files/" + msa_files[i], overwrite=True)
-
         print("\nPiratical: running level 2 pipeline...\n")
 
         # Load up association files
@@ -739,7 +704,7 @@ class piratical_pipeline:
             os.system("rm -r s2d_files/* x1d_files/* plots/*")
 
         # Load up list of level 2b products - Not all cal files will have
-        #  been made in the previous step, so find the ones that do exist
+        # been made in the previous step, so find the ones that do exist
         existing_cal_files = glob.glob("cal_files/*_cal.fits")
         parent_cal_files = ["cal_files/" + i[:-10] + "cal.fits"
                             for i in self.uncal_files]
@@ -801,43 +766,49 @@ class piratical_pipeline:
                 Spec3Pipeline.call(asc3_list[i], input_dir="cal_files",
                                    output_dir="s2d_files", save_results=True)
 
-            # Rename output s2d files and delete junk outputs
-            for k in range(len(self.matched)):
+            s2d_files = glob.glob("s2d_files/jw*_s2d.fits")
 
-                filebase = self.matched["fileSetName"].values[k].split("_")[0]
+            for file in s2d_files:
+                hdul = fits.open(file)
 
-                f = glob.glob("s2d_files/" + filebase + "_"
-                              + self.matched["grating"].iloc[k] + "*"
-                              + self.matched["source_id"].iloc[k].astype(str)
-                              + "_s2d.fits")
+                ind = (str(hdul[1].header["SLITID"]) + "_"
+                       + str(hdul[0].header["MSAMETID"]) + "_"
+                       + str(hdul[0].header["MSAMETFL"]))
 
-                if len(f) == 1:
+                if ind not in self.slit_cat.index:
+                    continue
 
-                    if isinstance(self.matched["ID_1"].iloc[k], str):
-                        ID = self.matched["ID_1"].iloc[k]
-                    else:
-                        ID = self.matched["ID_1"].iloc[k].astype(str)
+                input_ids = np.unique(self.slit_cat.loc[ind, "id"]).tolist()
 
-                    s2d_name = ("s2d_files/" + ID
-                                + "_" + self.matched["grating"].iloc[k] + "_"
-                                + filebase + "_s2d.fits")
+                for j in range(len(input_ids)):
+                    if not isinstance(input_ids[j], str):
+                        input_ids[j] = str(input_ids[j])
 
-                    if os.path.exists(s2d_name):
+                s2d_out_names = ["s2d_files/" + input_id.strip() + "_"
+                                 + file.split("/")[1].split("_")[1] + "_"
+                                 + file.split("/")[1].split("_")[0]
+                                 + "_s2d.fits" for input_id in input_ids]
+
+                for s2d_out_name in s2d_out_names:
+
+                    if os.path.exists(s2d_out_name):
                         j = 2
                         while True:
-                            trial_s2d_name = s2d_name.replace("_s2d.fits",
-                                                              "_" + str(j)
-                                                              + "_s2d.fits")
-                            if not os.path.exists(trial_s2d_name):
+                            test_out_name = s2d_out_name.replace("_s2d.fits",
+                                                                 "_" + str(k)
+                                                                 + "_s2d.fits")
+                            if not os.path.exists(test_out_name):
                                 break
-                            j += 1
+                            k += 1
 
-                        s2d_name = trial_s2d_name
+                        s2d_out_name = test_out_name
 
-                    os.system("mv " + f[0] + " " + s2d_name)
+                    print(file, s2d_out_name)
+                    os.system("cp " + file + " " + s2d_out_name)
+                    self.l3_output_s2d_files.append(s2d_out_name)
 
-                    # append to the list of reduced s2d files
-                    self.l3_output_s2d_files.append(s2d_name)
+                os.system("rm " + file)
+                # append to the list of reduced s2d files
 
             os.system("rm s2d_files/*crf.fits s2d_files/*x1d.fits"
                       + " s2d_files/*cal.fits")
