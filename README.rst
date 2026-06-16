@@ -1,5 +1,4 @@
-.. image:: /images/logo.jpeg
-    :alt: Piratical logo
+.. image:: images/logo.jpeg
 
     NIRSpec Piratical Pipeline
 --------------------------
