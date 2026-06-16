@@ -241,7 +241,7 @@ class piratical_pipeline:
         msa_files = self.all_exp["msametfl"]
         msa_files = msa_files.drop_duplicates().values
 
-        print("\nDownloading MSA files from MAST...\n")
+        print("\nPiratical: downloading MSA files from MAST...\n")
 
         # Pull all msa metafiles from MAST
         for i in range(len(msa_files)):
