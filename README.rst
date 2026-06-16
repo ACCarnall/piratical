@@ -1,6 +1,6 @@
 .. image:: images/logo.jpeg
 
-    NIRSpec Piratical Pipeline
+NIRSpec Piratical Pipeline
 --------------------------
 
 Plunder spectra from the JWST archive.
@@ -11,7 +11,7 @@ FAQ/things to note
 
 Q: Code won't run, pipeline crashes
 
-A: Based on our testing the most likely cause for this is incompatible/bugged versions of one or more of the STScI python packages the jwst pipeline depends on. For starters, the pipeline is currently incompatible with python 3.14, so I'd recommend using python 3.13. STScI is also in the process of releasing v2.0.0 of the JWST pipeline which will undoubtedly cause chaos. For now I've required version lesseq 1.20.2 of the JWST pipeline, which seems stable. Some more-specific cases are dealt with below.
+A: Based on our testing the most likely cause for this is incompatible/bugged versions of one or more of the STScI python packages the jwst pipeline depends on, try upgrading these to the latest version.
 
 ....................
 
@@ -21,6 +21,6 @@ A: To run the JWST pipeline you need to set some environment variables so the pi
 
 ....................
 
-Q: A step in the pipeline is failing, potentially saying something about missing ASDF?
+Q: A step in the pipeline is failing, potentially saying something about missing ASDF or cannot reshape array?
 
 A: You might have a partially downloaded rate or uncal file (depending on whether you're skipping the L1 pipeline or not). Look in the uncal_files or rate_files directory for one or more files that are smaller than the others, try deleting them and running again. In the longer term we'll try to write something into the pipeline to automatically detect this.
