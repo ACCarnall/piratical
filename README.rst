@@ -1,4 +1,7 @@
-NIRSpec Piratical Pipeline
+.. image:: /images/logo.jpeg
+    :alt: Piratical logo
+
+    NIRSpec Piratical Pipeline
 --------------------------
 
 Plunder spectra from the JWST archive.

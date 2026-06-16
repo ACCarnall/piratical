@@ -268,7 +268,7 @@ class piratical_pipeline:
             # This next bit is maybe unnecessarily complicated?
             # could maybe just pull the info from the shutter table
             # ignoring the object table? Object coords are only in
-            # Object table though? hutter coords in shutter table?
+            # Object table though? Shutter coords in shutter table? No
 
             # Read in the objects table
             file = Table.read(msa_files[i], hdu=3)
@@ -792,7 +792,7 @@ class piratical_pipeline:
                 for s2d_out_name in s2d_out_names:
 
                     if os.path.exists(s2d_out_name):
-                        j = 2
+                        k = 2
                         while True:
                             test_out_name = s2d_out_name.replace("_s2d.fits",
                                                                  "_" + str(k)
@@ -803,7 +803,6 @@ class piratical_pipeline:
 
                         s2d_out_name = test_out_name
 
-                    print(file, s2d_out_name)
                     os.system("cp " + file + " " + s2d_out_name)
                     self.l3_output_s2d_files.append(s2d_out_name)
 
