@@ -13,6 +13,11 @@ log.disable(log.INFO)
 log.basicConfig(level=50)
 
 def get_nirspec_archival_exposures(force_mast_update=False):
+    """
+    Pulls all public NIRSpec MSA exposures from MAST and saves the catalogue to
+    a fits file.
+    """
+
 
     if os.path.exists("NIRSpec_all_exposures.fits") and not force_mast_update:
         print("\nPiratical: NIRSpec_all_exposures.fits exists, skipping MAST \
