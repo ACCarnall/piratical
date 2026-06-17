@@ -1,0 +1,5 @@
+astropy
+pandas
+numpy
+matplotlib
+sphinx_rtd_theme

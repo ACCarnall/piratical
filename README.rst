@@ -1,4 +1,4 @@
-.. image:: images/logo.jpeg
+.. image:: docs/images/logo.jpeg
 
 NIRSpec Piratical Pipeline
 --------------------------
