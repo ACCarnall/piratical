@@ -4,15 +4,12 @@ import os
 import logging as log
 import pandas as pd
 import jwst
-import datetime
 import warnings
 
 from astropy.io import fits
 from astropy.table import Table
 import astropy.units as u
 from astropy.coordinates import SkyCoord
-from mastquery import jwst as jwst_mq
-from astropy.time import Time
 
 from jwst.pipeline import Detector1Pipeline
 from jwst.pipeline import Spec2Pipeline
