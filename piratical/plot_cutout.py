@@ -18,7 +18,7 @@ except ImportError:
 
 
 def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
-    mask = cat["ID_1"] == ID
+    mask = cat["ID"] == ID
 
     cat = cat.to_pandas()
     if not np.all(mask):
@@ -28,8 +28,8 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
     ax = plt.subplot()
 
     # Start making the plot
-    coord = SkyCoord(cat["RA_1"].values[0]*u.degree,
-                     cat["DEC_1"].values[0]*u.degree)
+    coord = SkyCoord(cat["RA"].values[0]*u.degree,
+                     cat["DEC"].values[0]*u.degree)
 
     mos = fits.open(mos_file)
     if mos[0].data is None:
@@ -76,9 +76,9 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
             ra_slit_pix = np.copy(ra_slit)
             dec_slit_pix = np.copy(dec_slit)
 
-            if ((np.abs(np.mean(ra_slit) - cat["RA_1"].values[0]) < 1./3600)
+            if ((np.abs(np.mean(ra_slit) - cat["RA"].values[0]) < 1./3600)
                 and (np.abs(np.mean(dec_slit)
-                            - cat["DEC_1"].values[0]) < 1./3600)):
+                            - cat["DEC"].values[0]) < 1./3600)):
 
                 for e in range(5):
                     coord = wcs.world_to_pixel(SkyCoord(ra_slit[e]*u.degree,

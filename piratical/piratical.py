@@ -207,18 +207,18 @@ class piratical_pipeline:
         if self.gratings != "all":
             grating_mask = np.isin(matched["grating"].astype('str'),
                                    self.gratings)
-            if np.any(grating_mask):
+            if np.any(grating_mask) and not np.all(grating_mask):
                 matched = matched.groupby(grating_mask).get_group(True)
-            else:
+            elif not np.any(grating_mask):
                 raise Exception("No observations found for the desired "
                                 + f"grating(s): {self.gratings}")
 
         if self.programs != "all":
             program_mask = np.isin(matched["program"].astype('str'),
                                    self.programs)
-            if np.any(program_mask):
+            if np.any(program_mask) and not np.all(program_mask):
                 matched = matched.groupby(program_mask).get_group(True)
-            else:
+            elif not np.any(program_mask):
                 raise Exception("No observations found for the desired "
                                 + f"program(s): {self.programs}")
 
