@@ -16,7 +16,7 @@ setup(
 
     long_description=long_description,
 
-    url='https://bagpipes.readthedocs.io',
+    url='https://github.com/ACCarnall/piratical_pipeline',
 
     author='Adam Carnall, Ho-Hin Leung',
 
@@ -27,7 +27,7 @@ setup(
     include_package_data=True,
 
     install_requires=["numpy", "pandas", "astropy", "matplotlib",
-                      "scipy", "mastquery", "jwst"],
+                      "scipy", "mastquery", "jwst", "requests"],
 
     project_urls={
         "GitHub": "https://github.com/ACCarnall/piratical_pipeline"

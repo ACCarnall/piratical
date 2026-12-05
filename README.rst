@@ -23,4 +23,4 @@ A: To run the JWST pipeline you need to set some environment variables so the pi
 
 Q: A step in the pipeline is failing, potentially saying something about missing ASDF or cannot reshape array?
 
-A: You might have a partially downloaded rate or uncal file (depending on whether you're skipping the L1 pipeline or not). Look in the uncal_files or rate_files directory for one or more files that are smaller than the others, try deleting them and running again. In the longer term we'll try to write something into the pipeline to automatically detect this.
+A: You might have a partially downloaded rate or uncal file (depending on whether you're skipping the L1 pipeline or not). Since v0.4.2 downloads are written to a temporary .part file and only renamed once complete, so this shouldn't happen for new downloads, but files downloaded with older versions may still be truncated. Look in the uncal_files or rate_files directory for one or more files that are smaller than the others, try deleting them and running again.

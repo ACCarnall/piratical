@@ -109,3 +109,9 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# Piratical working data
+nohup.out
+examples/*_files/
+examples/NIRSpec_all_*.fits
+*.part

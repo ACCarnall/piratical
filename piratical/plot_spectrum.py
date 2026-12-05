@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib as mpl
@@ -8,25 +9,28 @@ from scipy.stats import median_abs_deviation
 from .extract_1d import get_wavs
 
 
-def plot_spectrum(s2d_file, spec1d, result, profile):
+def plot_spectrum(s2d_file, spec1d, result, profile, out_dir="plots"):
 
-    reduced = datamodels.open(s2d_file)
+    with datamodels.open(s2d_file) as reduced:
+        wavs = get_wavs(reduced)*10000
+        photmjsr = reduced.meta.photometry.conversion_megajanskys
+        data = reduced.data.copy()
+        err = reduced.err.copy()
+
+
     # Units are inconsistent between output files, fix to cgs
-    photmjsr = reduced.meta.photometry.conversion_megajanskys
-
-    wavs = get_wavs(reduced)*10000
-    spec2d = reduced.data*10**-17*2.9979*10**18/wavs**2/photmjsr
-    spec2d_err = reduced.err*10**-17*2.9979*10**18/wavs**2/photmjsr
+    spec2d = data*10**-17*2.9979*10**18/wavs**2/photmjsr
+    spec2d_err = err*10**-17*2.9979*10**18/wavs**2/photmjsr
     spec2d_err[spec2d_err == 0] = np.nan
 
     x = np.arange(spec2d.shape[0])
 
-    plt.figure(figsize=(12, 5))
+    fig = plt.figure(figsize=(12, 5))
     gs = mpl.gridspec.GridSpec(3, 7, hspace=0.1, wspace=0.1)
 
     # profile plot in bottom right
 
-    profile[np.isnan(profile)] = 0
+    profile = np.nan_to_num(profile)
     ax_profile = plt.subplot(gs[-1, 6])
     ax_profile.stairs(profile, edges=[0.5]+list(x+0.5), color='k',
                       orientation='horizontal')
@@ -82,5 +86,7 @@ def plot_spectrum(s2d_file, spec1d, result, profile):
     ax2.set_facecolor('lightgray')
     ax_profile.set_ylim(ax2.get_ylim())
 
-    plt.savefig("plots/" + s2d_file.split('/')[1][:-9] + ".pdf",
-                bbox_inches="tight")
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = os.path.basename(s2d_file).replace("_s2d.fits", ".pdf")
+    plt.savefig(os.path.join(out_dir, out_name), bbox_inches="tight")
+    plt.close(fig)

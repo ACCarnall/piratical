@@ -14,15 +14,16 @@ try:
     from msaexp.msa import MSAMetafile
     # pip install --no-deps msaexp grizli unik
 except ImportError:
-    pass
+    MSAMetafile = None
 
 
 def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
-    mask = cat["ID"] == ID
+    if MSAMetafile is None:
+        raise ImportError("make_cutouts=True requires msaexp, install with "
+                          "pip install --no-deps msaexp grizli unik")
 
-    cat = cat.to_pandas()
-    if not np.all(mask):
-        cat = cat.groupby(mask).get_group(True)
+    mask = np.asarray(cat["ID"] == ID)
+    cat = cat.to_pandas()[mask]
 
     fig = plt.figure(figsize=(2, 2))
     ax = plt.subplot()
@@ -31,15 +32,16 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
     coord = SkyCoord(cat["RA"].values[0]*u.degree,
                      cat["DEC"].values[0]*u.degree)
 
-    mos = fits.open(mos_file)
-    if mos[0].data is None:
-        ext = 1
-    else:
-        ext = 0
+    with fits.open(mos_file) as mos:
+        if mos[0].data is None:
+            ext = 1
+        else:
+            ext = 0
 
-    wcs = WCS(mos[ext].header)
-    cut = Cutout2D(mos[ext].data, coord, size*u.arcsec, wcs=wcs)
-    wcs = cut.wcs
+        wcs = WCS(mos[ext].header)
+        cut = Cutout2D(mos[ext].data, coord, size*u.arcsec, wcs=wcs,
+                       copy=True)
+        wcs = cut.wcs
 
     ax.imshow(cut.data, cmap="binary_r",
               norm=Normalize(vmin=np.percentile(cut.data, 5),
@@ -52,7 +54,6 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
         msa_path = msa_paths[i]
         msametid = msa_metadata_ids[i]
         # Load up the MSA file and restrict to shutters open for this grating
-        msam = fits.open(msa_path)
         msam = MSAMetafile(msa_path)
 
         obj_shutters = msam.regions_from_metafile(dither_point_index=1,
@@ -96,6 +97,7 @@ def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
             polygons.append(mpl.patches.Polygon(np.c_[ra_slit_pix,
                                                       dec_slit_pix]))
 
-            ax.legend(bbox_to_anchor=(1.05, 1), fontsize=12, frameon=False)
+    ax.legend(bbox_to_anchor=(1.05, 1), fontsize=12, frameon=False)
 
     plt.savefig("cutouts/cutout_" + str(ID) + ".pdf", bbox_inches="tight")
+    plt.close(fig)
