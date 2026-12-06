@@ -17,7 +17,8 @@ from astropy.time import Time
 __all__ = ["get_nirspec_archival_exposures", "get_nirspec_archival_objects",
            "merge_msa_files", "download_mast_file", "decode_bytes",
            "positive_source_ids", "VIRTUAL_ID_OFFSET",
-           "get_nirspec_msa_transforms", "get_nirspec_fixed_slit_exposures"]
+           "get_nirspec_msa_transforms", "get_nirspec_fixed_slit_exposures",
+           "get_current_l2_asn_files"]
 
 MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
 
@@ -354,6 +355,35 @@ def _query_mast_nirspec(filters, columns, timeout=180, page_size=2000,
         page += 1
 
     return pd.DataFrame(rows, columns=columns)
+
+
+def get_current_l2_asn_files(file_set_names, chunk_size=500):
+    """ Current level 2 association files of exposures (fileSetName, e.g.
+    jw01286001001_11101_00001) on MAST, which change name when MAST
+    reprocesses a program, so can differ from those in a cached exposure
+    table. Returns a DataFrame of fileSetName, detector (e.g. NRS1) and
+    asntable, or None if the query fails. """
+
+    names = sorted({str(f).strip() for f in file_set_names})
+    columns = ["fileSetName", "detector", "asntable"]
+    tables = []
+    for i in range(0, len(names), chunk_size):
+        res = _query_mast_nirspec(
+            [{"paramName": "fileSetName",
+              "values": names[i:i + chunk_size]}],
+            columns, what="level 2 associations")
+        if res is None:
+            return None
+        tables.append(res)
+
+    if not tables:
+        return pd.DataFrame(columns=columns)
+
+    res = pd.concat(tables, ignore_index=True)
+    for col in columns:
+        res[col] = res[col].astype(str).str.strip()
+    res = res[res["asntable"].str.endswith("_asn.json")]
+    return res.drop_duplicates().reset_index(drop=True)
 
 
 def get_nirspec_fixed_slit_exposures(

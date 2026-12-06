@@ -37,7 +37,8 @@ from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_msa_transforms,
                                     get_nirspec_fixed_slit_exposures,
                                     download_mast_file, decode_bytes,
-                                    positive_source_ids)
+                                    positive_source_ids,
+                                    get_current_l2_asn_files)
 
 MATCH_METHODS = ["catalogue", "shutters", "both"]
 
@@ -50,15 +51,18 @@ SLIT_METHODS = ["shutters", "fixed_slit_mode"]
 
 def cal_slit_id(h):
     """ Slit ID of a cal or s2d slit (a SCI extension header or a
-    SlitModel): SLITID, or jwst's fixed slit ID from the slit name. """
+    SlitModel): jwst's fixed slit ID for fixed slits, found from the slit
+    name (SLITID isn't set for fixed slit mode data, and in MSA data jwst
+    gives fixed slits small positive SLITIDs which aren't their fixed slit
+    numbers), otherwise SLITID. """
     if isinstance(h, fits.Header):
         slit_id, slit_name = h.get("SLITID"), h.get("SLTNAME")
     else:
         slit_id, slit_name = h.slitlet_id, h.name
-    if slit_id is not None:
-        return int(slit_id)
     if str(slit_name).strip().upper() in FIXED_SLIT_NUMS:
         return fixed_slit_id(slit_name)
+    if slit_id is not None:
+        return int(slit_id)
     return None
 
 
@@ -1083,10 +1087,21 @@ class piratical_pipeline:
 
         print("\nPiratical: downloading level 2 association files...\n")
 
-        available = []
+        available, failed = [], []
         for l2_asn_file in l2_asn_files:
             if download_mast_file(l2_asn_file, "rate_files", progress=False):
                 available.append(l2_asn_file)
+            else:
+                failed.append(l2_asn_file)
+
+        # Association files are renamed when MAST reprocesses a program, so
+        # look up the current ones for any that weren't found
+        if failed:
+            for l2_asn_file in self.current_l2_asn_files(failed):
+                if (l2_asn_file not in available
+                        and download_mast_file(l2_asn_file, "rate_files",
+                                               progress=False)):
+                    available.append(l2_asn_file)
 
         # Load up association files, plus those for extra passes over
         # exposures with several matched sources in one slitlet
@@ -1118,6 +1133,37 @@ class piratical_pipeline:
             for suffix in ["s2d.fits", "x1d.fits"]:
                 remove_files(f"cal_files/{f[:-10]}{suffix}")
                 remove_files(f"cal_files/{f[:-11]}_p[0-9]*_{suffix}")
+
+    def current_l2_asn_files(self, failed):
+        """ Current names on MAST of the level 2 association files for the
+        exposures (and detectors) in self.uncal_files whose association
+        files in the exposure table (failed) couldn't be downloaded,
+        usually because MAST has reprocessed them since the table was
+        made. """
+
+        exp = self.all_exp[self.all_exp["asntable"].isin(failed)]
+        file_set_names = exp["fileSetName"].str.strip().unique()
+        if len(file_set_names) == 0:
+            return []
+
+        print(f"\nPiratical: {len(failed)} level 2 association files from "
+              "NIRSpec_all_exposures.fits are no longer on MAST (the data "
+              "have probably been reprocessed since it was made, run with "
+              "force_mast_update=True to update it). Looking up the "
+              "current ones...\n")
+
+        current = get_current_l2_asn_files(file_set_names)
+        if current is None or len(current) == 0:
+            print("Piratical: couldn't find current level 2 association "
+                  "files, these exposures will be skipped.")
+            return []
+
+        # Only the detectors being reduced
+        wanted = {f[:-len("_uncal.fits")] for f in self.uncal_files}
+        keys = (current["fileSetName"] + "_"
+                + current["detector"].str.lower())
+        new = current.loc[keys.isin(wanted), "asntable"]
+        return [f for f in dict.fromkeys(new) if f not in failed]
 
     def extra_l2_associations(self, l2_asn_files):
         """ Level 2 associations for the extra passes made over exposures
@@ -1357,9 +1403,10 @@ class piratical_pipeline:
             path = "cal_files/" + name
             with datamodels.open(path) as model:
                 for slit in model.slits:
-                    if cal_slit_id(slit) in file_changes:
+                    slit_id = cal_slit_id(slit)
+                    if slit_id in file_changes:
                         (slit.source_name, slit.source_id,
-                         slit.source_alias) = file_changes[slit.slitlet_id]
+                         slit.source_alias) = file_changes[slit_id]
                 model.save(path + ".tmp.fits")
             os.replace(path + ".tmp.fits", path)
 

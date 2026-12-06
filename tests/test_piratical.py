@@ -901,8 +901,10 @@ def test_s2d_input_sources_fixed_slits(tmp_path):
     s2d = str(tmp_path / "msa_fs_s2d.fits")
     hdul = fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU()])
     hdul[0].header.update(MSAMETID=1, MSAMETFL=msa)
-    hdul[1].header.update(SLITID=-102, SRCNAME="1234_900000005",
-                          SOURCEID=900000005)
+    # jwst gives fixed slits in MSA data small positive SLITIDs
+    hdul[1].header.update(SLTNAME="S200A2", SLITID=2,
+                          SRCNAME="1234_900000005", SOURCEID=900000005)
+    assert pp.cal_slit_id(hdul[1].header) == -102
     hdul.writeto(s2d)
     components = {"1234_900000005": {(1, msa, 1, -102)}}
     assert list(pipe.s2d_input_sources(s2d, components)["id"]) == ["msa_fs"]
@@ -1130,3 +1132,53 @@ def test_pipeline_init_offline_fixed_slits(tmp_path, monkeypatch):
         assert s.stellarity == -1
         seen.add(alias)
     assert seen == {99999, 99998}
+
+
+def test_l2_asn_files_renamed_on_mast(tmp_path, monkeypatch):
+    """ Level 2 association files missing from MAST (renamed when it
+    reprocesses a program) are replaced by the current ones, for the
+    detectors being reduced only. """
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("rate_files")
+    pipe = object.__new__(pp.piratical_pipeline)
+    pipe.all_exp = pd.DataFrame({
+        "fileSetName": ["jw01286001001_11101_00001"] * 2
+        + ["jw01286001001_11101_00002"] * 2,
+        "asntable": ["old_00066_asn.json", "old_00063_asn.json",
+                     "old_00065_asn.json", "old_00062_asn.json"]})
+    pipe.uncal_files = ["jw01286001001_11101_00001_nrs1_uncal.fits",
+                        "jw01286001001_11101_00002_nrs1_uncal.fits"]
+    pipe.req_l2_asn_files = list(pipe.all_exp["asntable"])
+
+    def fake_download(filename, out_dir, **kwargs):
+        if filename.startswith("old"):
+            return False
+        with open(os.path.join(out_dir, filename), "w") as f:
+            json.dump({"products": []}, f)
+        return True
+
+    queried = []
+
+    def fake_current(file_set_names):
+        queried.extend(file_set_names)
+        return pd.DataFrame({
+            "fileSetName": ["jw01286001001_11101_00001"] * 2
+            + ["jw01286001001_11101_00002"] * 2,
+            "detector": ["NRS1", "NRS2", "NRS1", "NRS2"],
+            "asntable": ["new_00066_asn.json", "new_00063_asn.json",
+                         "new_00065_asn.json", "new_00062_asn.json"]})
+
+    ran = []
+
+    class FakeSpec2:
+        def run(self, asn):
+            ran.append(os.path.basename(asn))
+
+    monkeypatch.setattr(pp, "download_mast_file", fake_download)
+    monkeypatch.setattr(pp, "get_current_l2_asn_files", fake_current)
+    monkeypatch.setattr(pp, "Spec2Pipeline", FakeSpec2)
+
+    pipe.run_l2_pipeline()
+    assert sorted(queried) == ["jw01286001001_11101_00001",
+                               "jw01286001001_11101_00002"]
+    assert sorted(ran) == ["new_00065_asn.json", "new_00066_asn.json"]
