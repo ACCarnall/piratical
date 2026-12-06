@@ -17,7 +17,7 @@ from astropy.time import Time
 __all__ = ["get_nirspec_archival_exposures", "get_nirspec_archival_objects",
            "merge_msa_files", "download_mast_file", "decode_bytes",
            "positive_source_ids", "VIRTUAL_ID_OFFSET",
-           "get_nirspec_msa_transforms"]
+           "get_nirspec_msa_transforms", "get_nirspec_fixed_slit_exposures"]
 
 MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
 
@@ -311,6 +311,105 @@ def get_mast_s_regions(msa_files, timeout=180, page_size=500):
 
     columns = ["fileSetName", "msametfl", "msametid", "patt_num", "s_region"]
     return pd.DataFrame(rows, columns=columns)
+
+
+# exp_types of the target acquisitions which place fixed slit targets
+FS_TA_EXP_TYPES = ["NRS_WATA", "NRS_TACQ", "NRS_TASLIT"]
+
+FS_EXPOSURE_COLUMNS = ["fileSetName", "detector", "exp_type", "subarray",
+                       "fxd_slit", "grating", "filter", "targ_ra",
+                       "targ_dec", "xoffset", "yoffset", "patt_num",
+                       "gs_v3_pa", "s_region", "asntable", "title",
+                       "pi_name", "effexptm", "publicReleaseDate_mjd"]
+
+
+def _query_mast_nirspec(filters, columns, timeout=180, page_size=2000,
+                        what="exposures"):
+    """ Paged query of the MAST JWST NIRSpec table. Returns a DataFrame,
+    or None if the query fails. """
+
+    import json
+
+    rows, page = [], 1
+    while True:
+        request = {"service": "Mast.Jwst.Filtered.Nirspec", "format": "json",
+                   "pagesize": page_size, "page": page,
+                   "params": {"columns": ",".join(columns),
+                              "filters": filters}}
+        try:
+            r = requests.post(MAST_INVOKE_URL,
+                              data={"request": json.dumps(request)},
+                              timeout=timeout)
+            r.raise_for_status()
+            result = r.json()
+        except (requests.RequestException, ValueError) as err:
+            warnings.warn(f"Piratical: MAST query for {what} failed: {err}")
+            return None
+
+        data = result.get("data", [])
+        rows += data
+        total = result.get("paging", {}).get("rowsTotal", len(data))
+        if len(data) < page_size or page*page_size >= total:
+            break
+        page += 1
+
+    return pd.DataFrame(rows, columns=columns)
+
+
+def get_nirspec_fixed_slit_exposures(
+        force_mast_update=False,
+        out_name="NIRSpec_fixed_slit_exposures.fits"):
+    """ Public NIRSpec fixed slit mode exposures (EXP_TYPE NRS_FIXEDSLIT),
+    one row per exposure per detector, from their level 2b cal products,
+    with the pointing information needed to place the fixed slits on the
+    sky (see fixed_slits.fixed_slit_mode_transforms). The ta column says
+    whether the visit started with a target acquisition. Cached in
+    out_name (~2 MB). """
+
+    if os.path.exists(out_name) and not force_mast_update:
+        print(f"\nPiratical: {out_name} exists, skipping MAST query. To "
+              "pull new MAST obs set force_mast_update=True.")
+        return decode_bytes(Table.read(out_name).to_pandas())
+
+    print("\nPiratical: querying MAST for all NIRSpec fixed slit "
+          "exposures...")
+
+    def query(exp_types, columns):
+        return _query_mast_nirspec(
+            [{"paramName": "productLevel", "values": ["2b"]},
+             {"paramName": "exp_type", "values": exp_types},
+             {"paramName": "filename", "values": [],
+              "freeText": "%_cal.fits"}],
+            columns, what="fixed slit exposures")
+
+    res = query(["NRS_FIXEDSLIT"], FS_EXPOSURE_COLUMNS)
+    ta = query(FS_TA_EXP_TYPES, ["fileSetName"])
+    if res is None or ta is None:
+        raise Exception("Piratical: MAST query for NIRSpec fixed slit "
+                        "exposures failed, try again later.")
+
+    # Drop files that have not yet been publicly released
+    mjd = Time(datetime.datetime.now(datetime.timezone.utc), scale="utc").mjd
+    res = res[res["publicReleaseDate_mjd"].astype(float) < mjd]
+
+    res = res.drop_duplicates(["fileSetName", "detector"])
+    res = res.sort_values(["fileSetName", "detector"]).reset_index(drop=True)
+    res["visit"] = res["fileSetName"].str[:13]
+    res["ta"] = res["visit"].isin(set(ta["fileSetName"].str[:13]))
+
+    res = res.rename(columns={"pi_name": "proposal_pi",
+                              "effexptm": "exptime"})
+    for c in ["fxd_slit", "subarray", "s_region", "asntable", "title",
+              "proposal_pi", "filter", "grating"]:
+        res[c] = res[c].fillna("").astype(str)
+    for c in ["targ_ra", "targ_dec", "xoffset", "yoffset", "gs_v3_pa",
+              "exptime"]:
+        res[c] = pd.to_numeric(res[c], errors="coerce")
+    res["patt_num"] = pd.to_numeric(res["patt_num"],
+                                    errors="coerce").fillna(0).astype(int)
+
+    Table.from_pandas(res).write(out_name, overwrite=True)
+    return decode_bytes(Table.read(out_name).to_pandas())
 
 
 def get_nirspec_msa_transforms(all_exp, force_update=False,

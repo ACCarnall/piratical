@@ -222,7 +222,9 @@ def test_pipeline_init_offline(tmp_path, monkeypatch):
 
     cat = Table.read(os.path.join(CARNALL_DIR, "table2.fits"))
 
-    pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"])
+    pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"],
+                                        match_method="catalogue",
+                                        fixed_slit_mode=False)
 
     assert len(pipe.matched) > 0
     assert set(pipe.matched["grating"]) == {"PRISM"}
@@ -593,9 +595,12 @@ def test_pipeline_init_offline_shutter_matching(tmp_path, monkeypatch):
 
     cat = Table.read(os.path.join(CARNALL_DIR, "table2.fits"))
 
-    cat_pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"])
+    cat_pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"],
+                                            match_method="catalogue",
+                                            fixed_slit_mode=False)
     pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"],
-                                        match_method="both")
+                                        match_method="both",
+                                        fixed_slit_mode=False)
 
     assert os.path.exists("NIRSpec_all_msa_transforms.fits")
     assert os.path.exists("input_catalogue_shutter_matches.fits")
@@ -861,3 +866,267 @@ def test_s2d_input_sources(tmp_path):
     components = {"1234_300": {(1, msa, 1, 5), (2, msa, 1, 9)}}
     ids = pipe.s2d_input_sources(s2d, components)["id"]
     assert sorted(ids) == ["cat", "shut"]
+
+
+def test_s2d_input_sources_fixed_slits(tmp_path):
+    """ Fixed slit mode s2d files (SLTNAME and SOURCEID only) go to the
+    sources matched to their slit, and fixed slit targets added to MSA
+    files to their source ID. """
+    pipe = object.__new__(pp.piratical_pipeline)
+    config = pp.fixed_slit_mode_config("jw02285002001_03104_00001")
+    msa = "jw01234001001_01_msa.fits"
+    pipe.slit_cat = pd.DataFrame({
+        "id": ["in_s200a1", "in_s400a1", "msa_fs"],
+        "msa_file": [config, config, msa], "msa_meta_id": [0, 0, 1],
+        "slit_id": [-101, -103, -102], "ra": [0.] * 3, "dec": [0.] * 3,
+        "match_method": ["fixed_slit_mode", "fixed_slit_mode",
+                         "fixed_slit"],
+        "source_id": [1, 13, 900000005],
+        "msa_ra": [0.] * 3, "msa_dec": [0.] * 3})
+    pipe.slit_cat.index = ["x"] * 3
+
+    sci = fits.Header({"SLTNAME": "S200A1", "SOURCEID": 1})
+    assert pp.cal_slit_id(sci) == -101
+    name = pp.fs_mode_source_name(sci)
+
+    s2d = str(tmp_path / "fs_s2d.fits")
+    hdul = fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(header=sci)])
+    hdul[0].header["EXP_TYPE"] = "NRS_FIXEDSLIT"
+    hdul.writeto(s2d)
+    components = {name: {(1, config, 0, -101)},
+                  "FS_13": {(1, config, 0, -103)}}
+    assert list(pipe.s2d_input_sources(s2d, components)["id"]) == \
+        ["in_s200a1"]
+
+    s2d = str(tmp_path / "msa_fs_s2d.fits")
+    hdul = fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU()])
+    hdul[0].header.update(MSAMETID=1, MSAMETFL=msa)
+    hdul[1].header.update(SLITID=-102, SRCNAME="1234_900000005",
+                          SOURCEID=900000005)
+    hdul.writeto(s2d)
+    components = {"1234_900000005": {(1, msa, 1, -102)}}
+    assert list(pipe.s2d_input_sources(s2d, components)["id"]) == ["msa_fs"]
+
+
+# ------------------------------------------------------------- fixed slits
+
+from piratical import fixed_slits as fsl
+
+FS_MSA_FILE = os.path.join(CARNALL_DIR, "msa_files",
+                           "jw05734002001_01_msa.fits")
+
+
+def test_fixed_slit_geometry():
+    g = fsl.load_fixed_slit_geometry()
+    width, length = g.size("S200A1")
+    assert 0.18 < width < 0.21 and 3.2 < length < 3.4
+    assert 0.38 < g.size("S400A1")[0] < 0.41
+
+    x, y = np.array([0.3, -0.1]), np.array([-0.4, 0.2])
+    np.testing.assert_allclose(g.to_slit("S200A2", *g.to_uv("S200A2", x, y)),
+                               (x, y), atol=1e-10)
+
+    # Edge distances: centre, across the narrow axis, outside
+    d = fsl.slit_edge_distance(g, "S200A1", [0., 0.5, 0.75], [0., 0., 0.])
+    np.testing.assert_allclose(d[:2], [500.*width, 0.], atol=1e-6)
+    assert d[2] < 0
+
+
+def test_fixed_slit_ids_and_passes():
+    assert fsl.fixed_slit_id("S200A1") == -101
+    assert fsl.fixed_slit_id("s200b1") == -105
+
+    shut = np.array([(5, b"NONE"), (-1, b"S400A1"), (-1, b"S200A2")],
+                    dtype=[("slitlet_id", "i2"), ("fixed_slit", "S7")])
+    assert list(fsl.msa_slit_ids(shut)) == [5, -103, -102]
+
+    # Source 1 shares S200A1 with a planned target in dither 1, source 2
+    # shares it with source 1 in dither 2, source 3 is elsewhere
+    hits = pd.DataFrame({
+        "source_id": [1, 1, 2, 3],
+        "msa_metadata_id": [7, 7, 7, 7],
+        "dither_point_index": [1, 2, 2, 1],
+        "fixed_slit": ["S200A1", "S200A1", "S200A1", "S400A1"]})
+    passes = fsl.fixed_slit_passes(hits, {1: {(7, 1, "S200A1")}})
+    assert passes == {1: 2, 2: 1, 3: 1}
+
+
+def _fake_fixed_slit_exposures(phi_deg, header_offset, yoffsets, subarray,
+                               ta, ra0=53.1, dec0=-27.8, primary="S200A1"):
+    """ Fixed slit mode exposure rows like get_nirspec_fixed_slit_exposures
+    gives, with slit outlines (RA, Dec bounding boxes) made from a known
+    rotation, placing the target at its planned position, and a header
+    pointing offset (arcsec, xi, eta). """
+    g = fsl.load_fixed_slit_geometry()
+    phi = np.radians(phi_deg)
+    rows = []
+    for k, yoff in enumerate(yoffsets):
+        ut, vt = g.ideal_to_uv(primary, 0., yoff)
+        a, b = np.cos(phi), np.sin(phi)
+        header = {"a": a, "b": b, "ra0": ra0, "dec0": dec0,
+                  "tx": -(a*ut - b*vt) + header_offset[0],
+                  "ty": -(b*ut + a*vt) + header_offset[1]}
+        polys = []
+        for slit in fsl.subarray_slits(subarray):
+            x = np.array([-0.5, 0.5, 0.5, -0.5])
+            y = fsl.OUTLINE_Y*np.array([-1, -1, 1, 1])
+            ra, dec = fsl.uv_to_sky(*g.to_uv(slit, x, y), header)
+            box = [(ra.min(), dec.min()), (ra.max(), dec.min()),
+                   (ra.max(), dec.max()), (ra.min(), dec.max())]
+            polys.append("POLYGON ICRS " + " ".join(f"{r:.9f} {d:.9f}"
+                                                    for r, d in box))
+        rows.append({"fileSetName": f"jw09999001001_03104_0000{k+1}_nrs1",
+                     "fxd_slit": primary, "targ_ra": ra0, "targ_dec": dec0,
+                     "xoffset": 0., "yoffset": yoff, "patt_num": k + 1,
+                     "subarray": subarray, "ta": ta,
+                     "s_region": " ".join(polys)})
+    return pd.DataFrame(rows)
+
+
+def test_fixed_slit_mode_transforms_recover_rotation():
+    """ A nodded, full-frame visit with target acquisition: the rotation
+    comes from the outline centres, the target lands at its planned
+    position in its slit and the header offset is measured. """
+    exp = _fake_fixed_slit_exposures(37., (0.12, -0.08), [-0.6, 0., 0.6],
+                                     "FULL", ta=True)
+    tr = fsl.fixed_slit_mode_transforms(exp)
+    assert tr["fit_ok"].all() and len(tr) == 3
+    np.testing.assert_allclose(tr["a"], np.cos(np.radians(37.)), atol=1e-5)
+    np.testing.assert_allclose(tr["b"], np.sin(np.radians(37.)), atol=1e-5)
+    assert (tr["astrometry"] == "target_acq").all()
+    np.testing.assert_allclose(tr["header_dxi_mas"], 120., atol=2.)
+    np.testing.assert_allclose(tr["header_deta_mas"], -80., atol=2.)
+    assert tr["slits"].iloc[0] == ",".join(fsl.FIXED_SLITS)
+    assert list(tr["dither_point_index"]) == [1, 2, 3]
+
+    # The target is in S200A1 in every nod, at its planned position
+    hits = fsl.match_to_fixed_slits([53.1], [-27.8], tr)
+    assert set(hits["fixed_slit"]) == {"S200A1"} and len(hits) == 3
+    g = fsl.load_fixed_slit_geometry()
+    for yoff, (_, h) in zip([-0.6, 0., 0.6], hits.iterrows()):
+        np.testing.assert_allclose(
+            (h["x_slit"], h["y_slit"]),
+            g.to_slit("S200A1", *g.ideal_to_uv("S200A1", 0., yoff)),
+            atol=1e-4)
+
+    # The header pointing puts the target where the header WCS does
+    t = tr.iloc[1]
+    ra, dec = fsl.header_frame_position(53.1, -27.8, t)
+    xi, eta = fsl.tangent_plane(np.atleast_1d(ra), np.atleast_1d(dec),
+                                53.1, -27.8)
+    np.testing.assert_allclose([xi[0], eta[0]], [0.12, -0.08], atol=2e-3)
+
+
+def test_fixed_slit_mode_single_pointing():
+    """ One full-frame exposure without target acquisition: the rotation
+    comes from the outlines of the different slits, and the header
+    pointing is used. A single centred slit is ambiguous (its outline is
+    the same rotated by -phi or 180 deg) so isn't trusted. """
+    exp = _fake_fixed_slit_exposures(-63., (0.2, 0.1), [0.], "FULL",
+                                     ta=False)
+    tr = fsl.fixed_slit_mode_transforms(exp)
+    t = tr.iloc[0]
+    assert t["fit_ok"] and t["astrometry"] == "header"
+    assert t["position_error_mas"] == fsl.FS_POSITION_ERROR_MAS["header"]
+    assert abs(np.degrees(np.arctan2(t["b"], t["a"])) + 63.) < 1e-3
+    np.testing.assert_allclose(t["header_offset_mas"], np.hypot(200, 100),
+                               atol=2.)
+    # The transform follows the header, so the target is 0.22" off
+    # its planned position, and header_frame_position does nothing
+    hit = fsl.match_to_fixed_slits([53.1], [-27.8], tr)
+    assert list(hit["fixed_slit"]) == ["S200A1"]
+    assert fsl.header_frame_position(53.1, -27.8, t) == (53.1, -27.8)
+
+    exp = _fake_fixed_slit_exposures(-63., (0.2, 0.1), [0.], "SUBS200A1",
+                                     ta=False)
+    assert not fsl.fixed_slit_mode_transforms(exp)["fit_ok"].any()
+
+    # Outlines far from where the header should put them aren't trusted
+    exp = _fake_fixed_slit_exposures(-63., (8., 0.), [0., 0.6], "FULL",
+                                     ta=True)
+    assert not fsl.fixed_slit_mode_transforms(exp)["fit_ok"].any()
+
+
+@pytest.mark.skipif(not os.path.exists(FS_MSA_FILE),
+                    reason="MSA file with fixed slit targets not available")
+def test_planned_fixed_slit_targets_land_in_their_slits():
+    tr = mg.fit_exposure_transforms([FS_MSA_FILE])
+    shut, src = mg.read_msa_tables(FS_MSA_FILE)
+    fs = shut[shut["fixed_slit"].astype(str).str.strip()
+              .isin(fsl.FIXED_SLITS)]
+    assert len(fs)
+    targets = src[src["source_id"].isin(fs["source_id"])]
+
+    hits = fsl.match_to_fixed_slits(targets["ra"].values,
+                                    targets["dec"].values, tr,
+                                    ids=targets["source_id"].values)
+
+    found = set(zip(hits["input_index"], hits["msa_metadata_id"],
+                    hits["dither_point_index"], hits["fixed_slit"]))
+    for row in fs.itertuples():
+        if not tr[(tr["msa_metadata_id"] == row.msa_metadata_id)
+                  & (tr["dither_point_index"] == row.dither_point_index)
+                  ]["fit_ok"].any():
+            continue
+        assert (row.source_id, row.msa_metadata_id, row.dither_point_index,
+                row.fixed_slit.strip()) in found
+
+    # Centred across the slit, to the precision of the astrometry
+    width = fsl.load_fixed_slit_geometry().size("S200A1")[0]
+    assert np.all(np.abs(hits["x_slit"])*width < 0.02)
+
+
+@needs_carnall
+def test_pipeline_init_offline_fixed_slits(tmp_path, monkeypatch):
+    from jwst.assign_wcs.nirspec import get_open_msa_slits
+
+    monkeypatch.chdir(tmp_path)
+    for f in ["NIRSpec_all_exposures.fits", "NIRSpec_all_objects.fits"]:
+        os.symlink(os.path.join(CARNALL_DIR, f), f)
+    os.symlink(os.path.join(CARNALL_DIR, "msa_files"), "msa_files")
+    monkeypatch.setattr(qna, "get_mast_s_regions", lambda *a, **k: None)
+
+    # Put two extra sources in the S200A1 slit of a PRISM exposure
+    msa = "jw04106007001_01_msa.fits"
+    tr = mg.fit_exposure_transforms([os.path.join("msa_files", msa)])
+    exp = Table.read("NIRSpec_all_exposures.fits").to_pandas()
+    exp = qna.decode_bytes(exp)
+    prism = exp[(exp["msametfl"].str.strip() == msa)
+                & (exp["grating"].str.strip() == "PRISM")]
+    metid = int(prism["msametid"].iloc[0])
+    t = tr[(tr["msa_metadata_id"] == metid)
+           & (tr["dither_point_index"] == 1)].iloc[0]
+
+    g = fsl.load_fixed_slit_geometry()
+    pos = [fsl.uv_to_sky(*g.to_uv("S200A1", x, y), t)
+           for x, y in [(0.1, 0.2), (-0.2, -0.1)]]
+    cat = Table({"ID": [99999, 99998], "RA": [float(p[0]) for p in pos],
+                 "DEC": [float(p[1]) for p in pos]})
+
+    pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"],
+                                        match_method="shutters",
+                                        fixed_slit_mode=False)
+
+    fs = pipe.matched[pipe.matched["match_method"] == "fixed_slit"]
+    assert set(fs["ID_1"]) == {99999, 99998}
+    assert set(fs["slitlet_id"]) == {-101}
+    assert set(pipe.slit_cat["slit_id"]) == {-101}
+    assert set(pipe.slit_cat["msa_ra"]) == set(cat["RA"])
+
+    # The sources share the slit, so the second goes in a second pass
+    assert msa in pipe.extra_l2_passes[2]
+
+    expected = {99999: (0.1, 0.2), 99998: (-0.2, -0.1)}
+    seen = set()
+    for path in [f"rate_files/{msa}", f"rate_files/pass2/{msa}"]:
+        slits = get_open_msa_slits(4106, path, metid, 1)
+        fs_slits = [s for s in slits if s.quadrant == 5]
+        assert len(fs_slits) == 1
+        s = fs_slits[0]
+        assert s.name == "S200A1" and s.slit_id == -101
+        alias = int(s.source_alias)
+        np.testing.assert_allclose((s.source_xpos, s.source_ypos),
+                                   expected[alias], atol=1e-4)
+        assert s.stellarity == -1
+        seen.add(alias)
+    assert seen == {99999, 99998}

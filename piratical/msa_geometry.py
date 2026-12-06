@@ -628,7 +628,8 @@ def _open_shutter_table(msa_path):
 def _flag(values):
     """ MSA file Y/N flag column as a stripped upper case str array. """
     return np.char.upper(np.char.strip(np.asarray(
-        [v.decode() if isinstance(v, bytes) else str(v) for v in values])))
+        [v.decode() if isinstance(v, bytes) else str(v) for v in values],
+        dtype=str)))
 
 
 def assign_primary_sources(metadata_id, slitlet_id, dither, source_id,

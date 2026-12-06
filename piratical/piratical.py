@@ -22,17 +22,59 @@ from stdatamodels.jwst import datamodels
 
 from .plot_cutout import plot_cutout
 from .plot_spectrum import plot_spectrum
-from .extract_1d import extract_1d, predict_y_centroid
+from .extract_1d import (extract_1d, predict_y_centroid,
+                         predict_fixed_slit_mode_y)
 from .msa_geometry import (match_to_open_shutters,
                            combinable_observation_groups,
                            assign_primary_sources, unify_slit_sources)
+from .fixed_slits import (match_to_fixed_slits, fixed_slit_id,
+                          msa_slit_ids, fixed_slit_passes,
+                          fixed_slit_shutter_rows, append_table_rows,
+                          FS_SOURCE_ID_OFFSET, FIXED_SLITS,
+                          FIXED_SLIT_NUMS, fixed_slit_mode_transforms)
 from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_archival_objects,
                                     get_nirspec_msa_transforms,
+                                    get_nirspec_fixed_slit_exposures,
                                     download_mast_file, decode_bytes,
                                     positive_source_ids)
 
 MATCH_METHODS = ["catalogue", "shutters", "both"]
+
+# Match methods whose sources are identified by their (MSA file) source ID
+SOURCE_ID_METHODS = ["catalogue", "fixed_slit"]
+
+# Match methods whose sources are identified by the slit they're in
+SLIT_METHODS = ["shutters", "fixed_slit_mode"]
+
+
+def cal_slit_id(h):
+    """ Slit ID of a cal or s2d slit (a SCI extension header or a
+    SlitModel): SLITID, or jwst's fixed slit ID from the slit name. """
+    if isinstance(h, fits.Header):
+        slit_id, slit_name = h.get("SLITID"), h.get("SLTNAME")
+    else:
+        slit_id, slit_name = h.slitlet_id, h.name
+    if slit_id is not None:
+        return int(slit_id)
+    if str(slit_name).strip().upper() in FIXED_SLIT_NUMS:
+        return fixed_slit_id(slit_name)
+    return None
+
+
+def fs_mode_source_name(h):
+    """ Name identifying the source of a fixed slit mode cal or s2d slit
+    (SCI extension header) for unify_cal_sources: jwst gives each slit its
+    own source ID (see get_fixed_slit_mode_matches). """
+    return "FS_" + str(h.get("SOURCEID", -1))
+
+
+def fixed_slit_mode_config(file_set_name):
+    """ Stand-in for the MSA configuration (msa_file_met_id) of a fixed
+    slit mode exposure: its visit and exposure sequence, e.g.
+    FS_jw02285002001_03102 for jw02285002001_03102_00001, shared by the
+    dithers (nods) of one grating setting. """
+    return "FS_" + "_".join(str(file_set_name).strip().split("_")[:2])
 
 # Table mapping each output s2d file to its input catalogue source
 S2D_SOURCES_FILE = "s2d_files/s2d_sources.csv"
@@ -106,13 +148,14 @@ class piratical_pipeline:
 
     match_method : str, optional
         How to decide which input sources were observed. "catalogue"
-        (default) matches input sources to the sources listed in the MSA
-        files of each program within match_radius. "shutters" instead
-        tests whether input sources fell on open shutters in each exposure,
-        whether or not they were listed in the MSA file, so also finds
-        sources observed serendipitously (e.g. in background shutters or
-        next to the intended target). "both" combines the two, preferring
-        the catalogue match where a source is found by both methods. See
+        matches input sources to the sources listed in the MSA files of
+        each program within match_radius. "shutters" instead tests whether
+        input sources fell on open shutters (and fixed slits, see
+        fixed_slits) in each exposure, whether or not they were listed in
+        the MSA file, so also finds sources observed serendipitously (e.g.
+        in background shutters or next to the intended target). "both"
+        (default) combines the two, preferring the catalogue match where a
+        source is found by both methods. See
         piratical.msa_geometry for how shutter positions are computed.
 
     match_radius : float, optional
@@ -140,6 +183,25 @@ class piratical_pipeline:
         without calibrators; negative values are more lenient. The
         astrometry and position_error_mas columns of the shutter matches
         table record which applies to each match.
+
+    fixed_slits : bool, optional
+        For match_method "shutters" or "both", also look for input sources
+        in the S200A1, S200A2, S400A1 and S200B1 fixed slits, which are
+        open in every MSA exposure. Sources found there are added to the
+        MSA file as fixed slit targets and processed like other matched
+        sources. Uses shutter_margin and shutter_error_margin in the same
+        way as for shutters. Defaults to True.
+
+    fixed_slit_mode : bool, optional
+        Also look for input sources in the fixed slits (S200A1, S200A2,
+        S400A1 and S200B1, where read out) of fixed slit mode
+        observations, which are found from the slit positions and
+        processed like shutter matches. The slits are placed on the sky
+        assuming the planned target is at its planned position in its
+        slit, as the jwst pipeline does, which a target acquisition
+        achieves to ~20 mas; otherwise the header pointing is good to a
+        few tenths of an arcsec. Uses shutter_margin and
+        shutter_error_margin as for shutters. Defaults to True.
 
     combine_observations : bool, optional
         Combine observations of the same sources in the same
@@ -188,8 +250,9 @@ class piratical_pipeline:
                  match_radius=0.2, make_cutouts=False, cutout_bg_path=None,
                  cutout_programs="all", force_rerun_l1=False,
                  force_rerun_l2=True, force_rerun_l3=True,
-                 match_method="catalogue", shutter_margin=0.,
-                 shutter_error_margin=0., combine_observations=True):
+                 match_method="both", shutter_margin=0.,
+                 shutter_error_margin=0., combine_observations=True,
+                 fixed_slits=True, fixed_slit_mode=True):
 
         if match_method not in MATCH_METHODS:
             raise ValueError(f"match_method must be one of {MATCH_METHODS}")
@@ -198,6 +261,8 @@ class piratical_pipeline:
         self.shutter_margin = shutter_margin
         self.shutter_error_margin = shutter_error_margin
         self.combine_observations = combine_observations
+        self.fixed_slits = fixed_slits
+        self.fixed_slit_mode = fixed_slit_mode
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.gratings = gratings
@@ -248,6 +313,9 @@ class piratical_pipeline:
             self.transforms = get_nirspec_msa_transforms(
                 self.all_exp, force_update=force_mast_update)
 
+        if self.fixed_slit_mode:
+            self.add_fixed_slit_mode_exposures(force_mast_update)
+
         self.get_input_catalogue_matches()
 
         # Figure out what uncal/rate, msa and l2_asn files are needed
@@ -263,7 +331,8 @@ class piratical_pipeline:
 
         # Drop duplicates
         self.uncal_files = list(dict.fromkeys(self.uncal_files))
-        self.req_msa_files = list(dict.fromkeys(req_exp["msametfl"].values))
+        self.req_msa_files = list(dict.fromkeys(
+            m for m in req_exp["msametfl"].values if str(m).strip()))
         self.req_l2_asn_files = list(dict.fromkeys(req_exp["asntable"].values))
 
         self.cut_down_msa_files()
@@ -291,6 +360,24 @@ class piratical_pipeline:
                 shutter_matched = shutter_matched[keep]
 
             tables.append(shutter_matched)
+
+        if self.match_method != "catalogue" and self.fixed_slits:
+            fs_matched = self.get_fixed_slit_matches(cat)
+
+            # As above, keep catalogue matches (e.g. planned fixed slit
+            # targets) in preference
+            if self.match_method == "both" and len(tables[0]):
+                done = set(zip(tables[0]["ID_1"],
+                               tables[0]["msa_file_met_id"].str.strip()))
+                keep = [k not in done for k in
+                        zip(fs_matched["ID_1"],
+                            fs_matched["msa_file_met_id"])]
+                fs_matched = fs_matched[keep]
+
+            tables.append(fs_matched)
+
+        if self.fixed_slit_mode:
+            tables.append(self.get_fixed_slit_mode_matches(cat))
 
         matched = pd.concat(tables, ignore_index=True)
 
@@ -335,7 +422,7 @@ class piratical_pipeline:
 
         # Shutter matches may share a source_id (e.g. 0 for background
         # slitlets), so also distinguish them by input ID and slitlet
-        shutter_rows = (self.matched["match_method"] == "shutters").values
+        shutter_rows = self.matched["match_method"].isin(SLIT_METHODS).values
         matched.loc[shutter_rows, "unique"] = (
             matched.loc[shutter_rows, "unique"] + "_"
             + matched.loc[shutter_rows, "ID_1"].astype(str) + "_"
@@ -384,7 +471,10 @@ class piratical_pipeline:
             os.makedirs("cutouts", exist_ok=True)
 
             for ID in object_list:
-                obj_match = self.matched[self.matched["ID_1"] == ID]
+                # Cutouts show MSA slitlets, so skip fixed slit mode data
+                obj_match = self.matched[
+                    (self.matched["ID_1"] == ID)
+                    & (self.matched["match_method"] != "fixed_slit_mode")]
 
                 if len(obj_match) == 0:
                     continue
@@ -502,6 +592,184 @@ class piratical_pipeline:
 
         return matched.drop(columns=["input_index", "slitlet_source_id"])
 
+    def get_fixed_slit_matches(self, cat):
+        """ Find input sources which fell in the fixed slits of MSA
+        exposures (see piratical.fixed_slits). Each is given the source ID
+        FS_SOURCE_ID_OFFSET plus its row in the input catalogue, under
+        which it is added to the MSA files in cut_down_msa_files. """
+
+        hits = match_to_fixed_slits(
+            cat["RA_1"].values, cat["DEC_1"].values, self.transforms,
+            margin_mas=1000.*self.shutter_margin,
+            error_margin=self.shutter_error_margin,
+            ids=np.arange(len(cat)))
+
+        hits = hits.drop_duplicates(["input_index", "msa_file",
+                                     "msa_metadata_id", "dither_point_index",
+                                     "fixed_slit"]).reset_index(drop=True)
+        hits["input_index"] = hits["input_index"].astype(np.int64)
+        hits["msa_metadata_id"] = hits["msa_metadata_id"].astype(np.int64)
+        hits["dither_point_index"] = hits["dither_point_index"].astype(
+            np.int64)
+        hits["source_id"] = FS_SOURCE_ID_OFFSET + hits["input_index"]
+        hits["msa_file"] = hits["msa_file"].str.strip()
+
+        out = hits.copy()
+        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
+        out = out.drop(columns=["input_index"])
+        out_name = (os.path.basename(self.catalogue_name)
+                    .replace(".fits", "") + "_fixed_slit_matches.fits")
+        if len(out):
+            Table.from_pandas(out).write(out_name, overwrite=True)
+
+        print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
+              f"fall in the fixed slits of MSA exposures"
+              + (f", see {out_name}." if len(out) else "."))
+
+        # Kept per dither for adding the sources to the MSA files
+        self.fixed_slit_hits = hits
+        if len(hits) == 0:
+            return pd.DataFrame(columns=list(cat.columns) + [
+                "msa_file", "msa_metadata_id", "fixed_slit", "slitlet_id",
+                "source_id", "msa_file_met_id", "fileSetName", "grating",
+                "msametfl", "asntable", "program", "RA_2", "DEC_2",
+                "separation", "match_method"])
+
+        keys = ["input_index", "msa_file", "msa_metadata_id", "fixed_slit"]
+        hits = hits.groupby(keys, as_index=False).agg(
+            n_dithers=("dither_point_index", "nunique"),
+            edge_distance_mas=("edge_distance_mas", "max"),
+            position_error_mas=("position_error_mas", "min"),
+            source_id=("source_id", "first"))
+
+        hits["slitlet_id"] = [fixed_slit_id(s) for s in hits["fixed_slit"]]
+        hits["msa_file_met_id"] = (hits["msa_file"] + "_"
+                                   + hits["msa_metadata_id"].astype(str))
+
+        exp_cols = ["fileSetName", "grating", "title", "proposal_pi",
+                    "filter-pupil", "msa_file_met_id", "msametfl",
+                    "asntable"]
+        exp = self.all_exp[exp_cols].copy()
+        exp["msa_file_met_id"] = exp["msa_file_met_id"].str.strip()
+
+        matched = hits.merge(exp, on="msa_file_met_id", how="inner")
+
+        cat_rows = cat.iloc[matched["input_index"].values]
+        matched = pd.concat([cat_rows.reset_index(drop=True),
+                             matched.reset_index(drop=True)], axis=1)
+
+        matched["program"] = matched["msa_file"].str[2:7].astype(int)
+        # The source is added to the MSA file at its input position
+        matched["RA_2"] = matched["RA_1"]
+        matched["DEC_2"] = matched["DEC_1"]
+        matched["separation"] = 0.
+        matched["match_method"] = "fixed_slit"
+
+        return matched.drop(columns=["input_index"])
+
+    def add_fixed_slit_mode_exposures(self, force_mast_update=False):
+        """ Load the fixed slit mode exposures and their sky transforms,
+        and add them to the exposure table (all_exp), with their exposure
+        sequence standing in for an MSA configuration (see
+        fixed_slit_mode_config) and no MSA file. """
+
+        fs = get_nirspec_fixed_slit_exposures(
+            force_mast_update=force_mast_update)
+        fs = fs[fs["fxd_slit"].str.strip().isin(FIXED_SLITS)]
+        self.fs_exp = fs.reset_index(drop=True)
+        self.fs_transforms = fixed_slit_mode_transforms(self.fs_exp)
+
+        exp = self.fs_exp.drop_duplicates("fileSetName")
+        exp = pd.DataFrame({
+            "fileSetName": exp["fileSetName"].str.strip(),
+            "msametfl": "", "msametid": 0,
+            "grating": exp["grating"].str.strip(),
+            "title": exp["title"], "proposal_pi": exp["proposal_pi"],
+            "filter-pupil": exp["filter"].str.strip(),
+            "asntable": exp["asntable"].str.strip(),
+            "exptime": exp["exptime"],
+            "msa_file_met_id": [fixed_slit_mode_config(f)
+                                for f in exp["fileSetName"]]})
+
+        self.all_exp = pd.concat([self.all_exp, exp], ignore_index=True)
+
+    def get_fixed_slit_mode_matches(self, cat):
+        """ Find input sources which fell in the fixed slits of fixed slit
+        mode exposures (see fixed_slits.fixed_slit_mode_transform). Their
+        source_id is the one jwst gives the slit: 1 for the primary slit,
+        10*primary + slit number for the others. """
+
+        hits = match_to_fixed_slits(
+            cat["RA_1"].values, cat["DEC_1"].values, self.fs_transforms,
+            margin_mas=1000.*self.shutter_margin,
+            error_margin=self.shutter_error_margin,
+            ids=np.arange(len(cat)))
+        hits["input_index"] = hits["input_index"].astype(np.int64)
+        hits["msa_file_met_id"] = [fixed_slit_mode_config(f)
+                                   for f in hits["fileSetName"]]
+
+        out = hits.drop(columns=["msa_file", "msa_metadata_id",
+                                 "n_calibrators"])
+        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
+        out = out.drop(columns=["input_index"])
+        out_name = (os.path.basename(self.catalogue_name)
+                    .replace(".fits", "") + "_fixed_slit_mode_matches.fits")
+        if len(out):
+            Table.from_pandas(out).write(out_name, overwrite=True)
+
+        counts = hits.drop_duplicates(["input_index", "astrometry"])
+        counts = counts.groupby("astrometry")["input_index"].nunique()
+        print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
+              "fall in the fixed slits of fixed slit mode exposures"
+              + (f", see {out_name} (by astrometry: {counts.to_dict()})."
+                 if len(out) else "."))
+
+        columns = list(cat.columns) + [
+            "msa_file", "msa_metadata_id", "fixed_slit", "slitlet_id",
+            "source_id", "msa_file_met_id", "fileSetName", "grating",
+            "msametfl", "asntable", "program", "RA_2", "DEC_2",
+            "separation", "match_method"]
+        if len(hits) == 0:
+            return pd.DataFrame(columns=columns)
+
+        keys = ["input_index", "msa_file_met_id", "fixed_slit"]
+        hits = hits.groupby(keys, as_index=False).agg(
+            n_dithers=("dither_point_index", "nunique"),
+            edge_distance_mas=("edge_distance_mas", "max"),
+            position_error_mas=("position_error_mas", "min"))
+
+        exp_cols = ["fileSetName", "grating", "title", "proposal_pi",
+                    "filter-pupil", "msa_file_met_id", "msametfl",
+                    "asntable"]
+        exp = self.all_exp[exp_cols].copy()
+        exp["msa_file_met_id"] = exp["msa_file_met_id"].str.strip()
+        matched = hits.merge(exp, on="msa_file_met_id", how="inner")
+
+        primary = self.fs_exp.drop_duplicates("fileSetName")
+        primary = dict(zip(primary["fileSetName"].str.strip(),
+                           primary["fxd_slit"].str.strip()))
+        prim = matched["fileSetName"].map(primary)
+        num = matched["fixed_slit"].map(FIXED_SLIT_NUMS)
+        matched["source_id"] = np.where(
+            matched["fixed_slit"] == prim, 1,
+            10*prim.map(FIXED_SLIT_NUMS) + num).astype(np.int64)
+        matched["slitlet_id"] = [fixed_slit_id(s)
+                                 for s in matched["fixed_slit"]]
+        matched["msa_file"] = matched["msa_file_met_id"]
+        matched["msa_metadata_id"] = 0
+
+        cat_rows = cat.iloc[matched["input_index"].values]
+        matched = pd.concat([cat_rows.reset_index(drop=True),
+                             matched.reset_index(drop=True)], axis=1)
+
+        matched["program"] = matched["fileSetName"].str[2:7].astype(int)
+        matched["RA_2"] = matched["RA_1"]
+        matched["DEC_2"] = matched["DEC_1"]
+        matched["separation"] = 0.
+        matched["match_method"] = "fixed_slit_mode"
+
+        return matched.drop(columns=["input_index"])
+
     def cut_down_msa_files(self):
         """ Removes unnecessary slits from MSA files and copies them over to
         the rate_files directory. Also generates the slit_cat which gives the
@@ -533,10 +801,11 @@ class piratical_pipeline:
                           + shut["msa_metadata_id"].astype(str).astype(object)
                           + "_" + msa_file)
 
+                # Fixed slit rows get jwst's fixed slit IDs (SLITID)
                 shut_df = pd.DataFrame({
                     "id_msam_msafile": unique.astype(str),
                     "msa_meta_id": shut["msa_metadata_id"].astype(np.int64),
-                    "slit_id": shut["slitlet_id"].astype(np.int64)})
+                    "slit_id": msa_slit_ids(shut)})
 
                 # Slitlets containing sources matched to the MSA catalogue
                 m = self.matched[cat_rows & (msametfl == msa_file)]
@@ -548,12 +817,26 @@ class piratical_pipeline:
                     shut_df.drop_duplicates(), on="id_msam_msafile")]
 
                 # Slitlets with input sources on their open shutters
-                m = self.matched[~cat_rows & (msametfl == msa_file)]
+                shutter_rows = self.matched["match_method"] == "shutters"
+                m = self.matched[shutter_rows & (msametfl == msa_file)]
                 m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
                                       "slitlet_id": "slit_id"})
                 wanted.append(m[["ID_1", "RA_1", "DEC_1", "match_method",
                                  "msa_meta_id", "slit_id", "source_id",
                                  "RA_2", "DEC_2"]])
+
+                keys = set(zip(*[pd.concat(wanted)[c].astype(np.int64)
+                                 for c in ["msa_meta_id", "slit_id"]]))
+
+                # Input sources in the fixed slits, added to the MSA file
+                fs_rows = self.matched["match_method"] == "fixed_slit"
+                m = self.matched[fs_rows & (msametfl == msa_file)]
+                m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
+                                      "slitlet_id": "slit_id"})
+                wanted.append(m[["ID_1", "RA_1", "DEC_1", "match_method",
+                                 "msa_meta_id", "slit_id", "source_id",
+                                 "RA_2", "DEC_2"]])
+                fs_hits = self.fixed_slit_matches_to_add(msa_file, m)
 
                 wanted = pd.concat(wanted, ignore_index=True)
                 wanted = wanted.drop_duplicates(["ID_1", "msa_meta_id",
@@ -567,10 +850,9 @@ class piratical_pipeline:
                     fits.ColDefs([newcol]) + msam[2].columns,
                     name="SHUTTER_INFO")
 
-                keys = set(zip(wanted["msa_meta_id"], wanted["slit_id"]))
                 mask = [k in keys for k in
                         zip(msam[2].data["msa_metadata_id"],
-                            msam[2].data["slitlet_id"])]
+                            msa_slit_ids(msam[2].data))]
                 msam[2].data = msam[2].data[np.array(mask, dtype=bool)]
 
                 # Fix virtual object IDs
@@ -582,15 +864,44 @@ class piratical_pipeline:
                 # passes for slitlets containing several matched sources
                 shut = msam[2].data
                 passes = assign_primary_sources(
-                    shut["msa_metadata_id"], shut["slitlet_id"],
+                    shut["msa_metadata_id"], msa_slit_ids(shut),
                     shut["dither_point_index"], shut["source_id"],
                     shut["background"], shut["primary_source"], targets)
 
+                # Add input sources in the fixed slits, in further passes
+                # where they share a fixed slit in a dither
                 full = msam[2].data.copy()
+                fs_names = {fixed_slit_id(n): n for n in FIXED_SLITS}
+                slit_ids = msa_slit_ids(full)
+                occupied = {}
+                for p, (rows, primary) in enumerate(passes, start=1):
+                    fs = rows[(slit_ids[rows] < -100) & primary]
+                    occupied[p] = set(zip(
+                        full["msa_metadata_id"][fs].astype(int),
+                        full["dither_point_index"][fs].astype(int),
+                        [fs_names[i] for i in slit_ids[fs]]))
+
+                fs_pass = fixed_slit_passes(fs_hits, occupied)
+                fs_hits["pass"] = fs_hits["source_id"].map(fs_pass)
+                n_pass = max([len(passes)] + list(fs_pass.values()))
+                passes += [(np.array([], int), np.array([], bool))] * (
+                    n_pass - len(passes))
+
+                if len(fs_hits):
+                    self.add_fixed_slit_sources(msam, fs_hits, msa_file)
+
                 for p, (rows, primary) in enumerate(passes, start=1):
                     data = full[rows]
                     data["primary_source"] = np.where(primary, "Y", "N")
                     msam[2].data = data
+
+                    add = fs_hits[fs_hits["pass"] == p]
+                    if len(add):
+                        cols = list(dict.fromkeys(
+                            list(data.columns.names) + ["fixed_slit"]))
+                        msam[2] = append_table_rows(
+                            msam[2], fixed_slit_shutter_rows(add, cols))
+                        data = msam[2].data
 
                     if p == 1:
                         msam.writeto("rate_files/" + msa_file,
@@ -604,6 +915,15 @@ class piratical_pipeline:
                         set(np.unique(data["msa_metadata_id"]).tolist())
 
             slit_cats.append(wanted)
+
+        # Fixed slit mode exposures: the slits containing input sources in
+        # each exposure sequence (see fixed_slit_mode_config)
+        m = self.matched[self.matched["match_method"] == "fixed_slit_mode"]
+        m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
+                              "slitlet_id": "slit_id"})
+        m = m[["ID_1", "RA_1", "DEC_1", "match_method", "msa_file",
+               "msa_meta_id", "slit_id", "source_id", "RA_2", "DEC_2"]]
+        slit_cats.append(m.drop_duplicates(["ID_1", "msa_file", "slit_id"]))
 
         slit_cat = pd.concat(slit_cats, ignore_index=True)
         slit_cat = slit_cat.rename(columns={"ID_1": "id", "RA_1": "ra",
@@ -620,6 +940,56 @@ class piratical_pipeline:
                                + self.slit_cat["msa_meta_id"].astype(str)
                                + "_" + self.slit_cat["msa_file"].astype(str))
         self.slit_cat["ind"] = self.slit_cat.index.values
+
+    def fixed_slit_matches_to_add(self, msa_file, matched):
+        """ Per dither positions of the input sources in the fixed slits
+        of an MSA file to add to it, for the fixed slit matches (rows of
+        self.matched, with msa_meta_id and slit_id columns) kept after
+        the grating and program cuts. """
+
+        hits = getattr(self, "fixed_slit_hits", None)
+        if hits is None or len(matched) == 0:
+            return pd.DataFrame(columns=["source_id", "msa_metadata_id",
+                                         "dither_point_index", "fixed_slit",
+                                         "x_slit", "y_slit", "ra", "dec",
+                                         "input_index"])
+
+        keep = set(zip(matched["source_id"].astype(np.int64),
+                       matched["msa_meta_id"].astype(np.int64),
+                       matched["slit_id"].astype(np.int64)))
+        hits = hits[hits["msa_file"] == msa_file]
+        mask = [k in keep for k in zip(
+            hits["source_id"].astype(np.int64),
+            hits["msa_metadata_id"].astype(np.int64),
+            [fixed_slit_id(s) for s in hits["fixed_slit"]])]
+        return hits[np.array(mask, dtype=bool)].reset_index(drop=True)
+
+    def add_fixed_slit_sources(self, msam, fs_hits, msa_file):
+        """ Add the input sources found in fixed slits to the SOURCE_INFO
+        table of an open MSA file, with stellarity -1 so they're treated
+        as point sources, like fixed slit mode targets. """
+
+        src = msam["SOURCE_INFO"]
+        sources = fs_hits.drop_duplicates("source_id")
+        clash = np.isin(sources["source_id"].values,
+                        np.asarray(src.data["source_id"]).astype(np.int64))
+        if np.any(clash):
+            raise ValueError(f"Fixed slit source IDs clash with sources in "
+                             f"{msa_file}: {sources['source_id'][clash]}")
+
+        program = int(msa_file[2:7])
+        ids = self.catalogue["ID"][sources["input_index"].values]
+        rows = {"program": np.full(len(sources), program),
+                "source_id": sources["source_id"].values,
+                "source_name": [f"{program}_{s}" for s in
+                                sources["source_id"]],
+                "alias": [str(i)[:31] for i in ids],
+                "ra": sources["ra"].values, "dec": sources["dec"].values,
+                "preimage_id": np.full(len(sources), "piratical"),
+                "stellarity": np.full(len(sources), -1.)}
+        rows = {c: v for c, v in rows.items() if c in src.columns.names}
+        idx = msam.index_of("SOURCE_INFO")
+        msam[idx] = append_table_rows(src, rows)
 
     def run_pipeline(self, pull_files=True, run_l1=True, run_l2=True,
                      run_l3=True, run_post_pipeline=True):
@@ -918,7 +1288,7 @@ class piratical_pipeline:
 
         Returns a dict of source name -> slitlets given that source. """
 
-        slits = []
+        slits, fs_slits = [], []
         for cal_file in cal_files:
             name = os.path.basename(cal_file)
             n_pass = re.search(r"_p(\d+)_cal\.fits$", name)
@@ -930,25 +1300,45 @@ class piratical_pipeline:
                 continue
 
             with hdul:
-                msa_file = str(hdul[0].header.get("MSAMETFL", "")).strip()
-                metid = int(hdul[0].header.get("MSAMETID", -1))
+                fs_mode = (str(hdul[0].header.get("EXP_TYPE", "")).strip()
+                           == "NRS_FIXEDSLIT")
+                if fs_mode:
+                    msa_file, metid = fixed_slit_mode_config(name), 0
+                else:
+                    msa_file = str(hdul[0].header.get("MSAMETFL",
+                                                      "")).strip()
+                    metid = int(hdul[0].header.get("MSAMETID", -1))
 
                 for ext in hdul[1:]:
-                    if ext.name != "SCI" or "SLITID" not in ext.header:
+                    if ext.name != "SCI":
                         continue
                     h = ext.header
+                    slit_id = cal_slit_id(h)
+                    if slit_id is None:
+                        continue
+                    if fs_mode:
+                        # Fixed slit mode slits have no source names, but
+                        # each slit has its own source ID
+                        fs_slits.append((fs_mode_source_name(h),
+                                         (n_pass, msa_file, metid, slit_id)))
+                        continue
                     slits.append({
-                        "file": name, "slitlet_id": int(h["SLITID"]),
-                        "key": (n_pass, msa_file, metid, int(h["SLITID"])),
+                        "file": name, "slitlet_id": slit_id,
+                        "key": (n_pass, msa_file, metid, slit_id),
                         "name": str(h.get("SRCNAME", "")),
                         "sid": int(h.get("SOURCEID", -1)),
                         "alias": str(h.get("SRCALIAS", "")),
                         "type": str(h.get("SRCTYPE", ""))})
 
-        if not slits:
-            return {}
+        components = {}
+        for name, key in fs_slits:
+            components.setdefault(name, set()).add(key)
 
-        cat = self.slit_cat[self.slit_cat["match_method"] == "catalogue"]
+        if not slits:
+            return components
+
+        cat = self.slit_cat[self.slit_cat["match_method"].isin(
+            SOURCE_ID_METHODS)]
         targets = set(zip(cat["msa_file"], cat["msa_meta_id"].astype(int),
                           cat["source_id"].astype(int)))
 
@@ -967,13 +1357,12 @@ class piratical_pipeline:
             path = "cal_files/" + name
             with datamodels.open(path) as model:
                 for slit in model.slits:
-                    if slit.slitlet_id in file_changes:
+                    if cal_slit_id(slit) in file_changes:
                         (slit.source_name, slit.source_id,
                          slit.source_alias) = file_changes[slit.slitlet_id]
                 model.save(path + ".tmp.fits")
             os.replace(path + ".tmp.fits", path)
 
-        components = {}
         for s, (name, sid, alias) in zip(slits, chosen):
             components.setdefault(name, set()).add(s["key"])
 
@@ -982,17 +1371,20 @@ class piratical_pipeline:
     def s2d_input_sources(self, s2d_file, components):
         """ Input catalogue sources an s2d file from the level 3 pipeline is
         for, using the slitlets that went into it (from unify_cal_sources):
-        sources matched to the MSA catalogue whose MSA source is the s2d's
-        source in one of those MSA configurations, and sources found on the
+        sources matched to the MSA catalogue (or added to the fixed slits)
+        whose MSA source is the s2d's source in one of those MSA
+        configurations, and sources found on the
         open shutters of one of those slitlets (in the first level 2 pass,
         so they get one product per slitlet). """
 
         with fits.open(s2d_file) as hdul:
             name = str(hdul[1].header.get("SRCNAME", ""))
+            if str(hdul[0].header.get("EXP_TYPE", "")) == "NRS_FIXEDSLIT":
+                name = fs_mode_source_name(hdul[1].header)
             sid = int(hdul[1].header.get("SOURCEID", -1))
-            slit_key = (str(hdul[1].header["SLITID"]) + "_"
-                        + str(hdul[0].header["MSAMETID"]) + "_"
-                        + str(hdul[0].header["MSAMETFL"]).strip())
+            slit_key = (str(cal_slit_id(hdul[1].header)) + "_"
+                        + str(hdul[0].header.get("MSAMETID", 0)) + "_"
+                        + str(hdul[0].header.get("MSAMETFL", "")).strip())
 
         keys = components.get(name)
         if not keys:
@@ -1009,10 +1401,10 @@ class piratical_pipeline:
         slitlet = list(zip(cat["msa_file"], cat["msa_meta_id"].astype(int),
                            cat["slit_id"].astype(int)))
 
-        catalogue = ((cat["match_method"] == "catalogue").values
+        catalogue = (cat["match_method"].isin(SOURCE_ID_METHODS).values
                      & (cat["source_id"].astype(int) == sid).values
                      & np.array([c in configs for c in config], dtype=bool))
-        shutters = ((cat["match_method"] == "shutters").values
+        shutters = (cat["match_method"].isin(SLIT_METHODS).values
                     & np.array([s in slitlets for s in slitlet], dtype=bool))
 
         return cat[catalogue | shutters].drop_duplicates("id")
@@ -1036,7 +1428,11 @@ class piratical_pipeline:
         for key, members in groups.items():
             visit, label = key.split("_", 1)
             msa_files = sorted({exp_msa.get("_".join(m.split("_")[:3]))
-                                for m in members} - {None})
+                                for m in members} - {None, ""})
+            if not msa_files:
+                # Fixed slit mode observations aren't combined
+                by_label.setdefault(key, {})[key] = msa_files
+                continue
             by_label.setdefault(label, {})[key] = msa_files
 
         merged = {}
@@ -1098,7 +1494,10 @@ class piratical_pipeline:
         Sources matched to the MSA catalogue use their MSA catalogue
         position, sources matched by shutter position their input catalogue
         position, relative to the slit's planned source (see
-        piratical.extract_1d.predict_y_centroid).
+        piratical.extract_1d.predict_y_centroid). Sources in fixed slit
+        mode data use their input catalogue position in the s2d WCS,
+        corrected for the header pointing offset (see
+        piratical.extract_1d.predict_fixed_slit_mode_y).
         The fit can still move the centroid by up to y_tolerance pixels,
         as sources aren't always where the MSA file planned them. Falls
         back on the brightest row if no prediction can be made. """
@@ -1121,6 +1520,15 @@ class piratical_pipeline:
 
         if not hasattr(self, "_extraction_transforms"):
             self._extraction_transforms = {}
+
+        if src is not None and src["match_method"] == "fixed_slit_mode":
+            # Fixed slit mode: from the s2d WCS, corrected for the header
+            # pointing offset after target acquisition
+            y = np.nan
+            if hasattr(self, "fs_transforms"):
+                y = predict_fixed_slit_mode_y(s2d_file, src["ra"],
+                                              src["dec"], self.fs_transforms)
+            return {"y_centroid": y} if np.isfinite(y) else {}
 
         y = predict_y_centroid(s2d_file, ra, dec,
                                transforms=self._extraction_transforms)

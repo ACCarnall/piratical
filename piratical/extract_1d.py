@@ -22,6 +22,35 @@ def _s2d_middle_wavelength(wcsobj, shape):
     return np.nanmedian(wavs)
 
 
+def predict_fixed_slit_mode_y(s2d_file, ra, dec, transforms):
+    """ Predicted spatial pixel position of a sky position in a fixed slit
+    mode s2d file, at the median wavelength, from its WCS, after shifting
+    the position to the frame of the header pointing (see
+    fixed_slits.header_frame_position) with the transform of an exposure
+    of the same visit (transforms from fixed_slits.
+    fixed_slit_mode_transforms). Returns NaN if this isn't possible. """
+
+    from .fixed_slits import header_frame_position
+
+    with datamodels.open(s2d_file) as s2d:
+        ny, nx = s2d.data.shape
+        visit = "jw{}{}{}".format(s2d.meta.observation.program_number,
+                                  s2d.meta.observation.observation_number,
+                                  s2d.meta.observation.visit_number)
+        tr = transforms[transforms["fileSetName"].str.startswith(visit)
+                        & transforms["fit_ok"].astype(bool)]
+        if len(tr) == 0:
+            return np.nan
+        ra, dec = header_frame_position(ra, dec, tr.iloc[0])
+        try:
+            wav = _s2d_middle_wavelength(s2d.meta.wcs, (ny, nx))
+            _, y = s2d.meta.wcs.invert(ra, dec, wav)
+        except Exception:
+            return np.nan
+
+    return float(y) if np.isfinite(y) and -0.5 < y < ny - 0.5 else np.nan
+
+
 def _s2d_input_cal_files(s2d, cal_dir):
     """ Cal files that went into an s2d file, from its level 3 association
     file. """
