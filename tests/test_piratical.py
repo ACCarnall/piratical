@@ -267,8 +267,10 @@ def make_fake_l3_pipeline(tmp_path, monkeypatch):
         open("cal_files/" + f[:-10] + "cal.fits", "w").close()
 
     pipe.slit_cat = pd.DataFrame(
-        {"id": ["gal1"], "ra": [150.], "dec": [2.],
-         "match_method": ["catalogue"]},
+        {"id": ["gal1"], "msa_file": ["jw01234001001_01_msa.fits"],
+         "msa_meta_id": [1], "slit_id": [7], "ra": [150.], "dec": [2.],
+         "match_method": ["catalogue"], "source_id": [42],
+         "msa_ra": [150.], "msa_dec": [2.]},
         index=["7_1_jw01234001001_01_msa.fits"])
 
     def fake_spec3(asn_file, input_dir, output_dir, save_results):
@@ -759,3 +761,103 @@ def test_header_pointing_cache(tmp_path, monkeypatch, msa_transforms):
     tr2 = qna.get_nirspec_msa_transforms(exp)
     assert len(calls) == 1
     assert len(tr2) == len(tr)
+
+
+# ------------------------------------------------- primary source passes
+
+def _shutter_rows(rows):
+    """ Columns of an MSA shutter table from (slitlet, dither, source,
+    background, primary) rows, all in metadata ID 1. """
+    sl, d, s, bkg, prim = (np.array(c) for c in zip(*rows))
+    return dict(metadata_id=np.ones(len(rows), dtype=int), slitlet_id=sl,
+                dither=d, source_id=s, background=bkg, primary=prim)
+
+
+def test_assign_primary_sources():
+    rows = _shutter_rows([
+        # Slitlet 1: targets 10 (primary in dithers 1-2, then gone) and 11
+        # (primary in dither 3), as in carnall2023b jw04233006002 slitlet 112
+        (1, 1, 10, "N", "Y"), (1, 1, 11, "N", "N"),
+        (1, 2, 10, "N", "Y"), (1, 2, 11, "N", "N"),
+        (1, 3, 11, "N", "Y"), (1, 3, 0, "Y", "N"),
+        # Slitlet 2: target 20 never primary, as in EXCELS slitlet 46
+        (2, 1, 21, "N", "Y"), (2, 1, 20, "N", "N"),
+        (2, 2, 21, "N", "Y"), (2, 2, 20, "N", "N"),
+        # Slitlet 3: no targets
+        (3, 1, 30, "N", "N"), (3, 1, 31, "N", "Y")])
+
+    passes = mg.assign_primary_sources(
+        rows["metadata_id"], rows["slitlet_id"], rows["dither"],
+        rows["source_id"], rows["background"], rows["primary"],
+        targets={(1, 10), (1, 11), (1, 20)})
+    assert len(passes) == 2
+
+    def primaries(rows_, prim):
+        out = {}
+        for r, p in zip(rows_, prim):
+            if p:
+                out[(rows["slitlet_id"][r], rows["dither"][r])] = \
+                    rows["source_id"][r]
+        return out
+
+    # Pass 1 keeps every row, with the primary rows first (jwst takes the
+    # slit's position from the first non-background row)
+    rows1, prim1 = passes[0]
+    assert sorted(rows1) == list(range(len(rows["slitlet_id"])))
+    assert np.all(np.diff(~prim1) >= 0)
+    assert primaries(rows1, prim1) == {(1, 1): 10, (1, 2): 10,
+                                       (2, 1): 20, (2, 2): 20, (3, 1): 31}
+
+    # Pass 2 only has the second target's slitlet
+    rows2, prim2 = passes[1]
+    assert set(rows["slitlet_id"][rows2]) == {1}
+    assert primaries(rows2, prim2) == {(1, 1): 11, (1, 2): 11, (1, 3): 11}
+
+
+def test_unify_slit_sources():
+    msa = "jw01234001001_01_msa.fits"
+    a, b, c = (1, msa, 1, 5), (1, msa, 1, 6), (1, msa, 1, 7)
+    slits = [
+        # Primary source 100 in two dithers, 101 in one -> 100, but the
+        # background slit isn't merged (it's calibrated as extended)
+        (a, "1234_100", 100, "POINT"), (a, "1234_100", 100, "POINT"),
+        (a, "1234_101", 101, "POINT"), (a, "1234_BKG5", 5, "EXTENDED"),
+        # Target 300 is chosen over the more common 200, and an extended
+        # source isn't merged with point sources
+        (b, "1234_200", 200, "POINT"), (b, "1234_200", 200, "POINT"),
+        (b, "1234_300", 300, "POINT"), (b, "1234_400", 400, "EXTENDED"),
+        (c, "1234_BKG7", 7, "EXTENDED")]
+    keys, names, ids, types = zip(*slits)
+    aliases = [n.split("_")[1] for n in names]
+
+    chosen = mg.unify_slit_sources(keys, names, ids, aliases, types,
+                                   targets={(msa, 1, 300)})
+    assert [name for name, _, _ in chosen] == [
+        "1234_100", "1234_100", "1234_100", "1234_BKG5",
+        "1234_300", "1234_300", "1234_300", "1234_400", "1234_BKG7"]
+    assert chosen[2] == ("1234_100", 100, "100")
+
+
+def test_s2d_input_sources(tmp_path):
+    pipe = object.__new__(pp.piratical_pipeline)
+    msa = "jw01234001001_01_msa.fits"
+    pipe.slit_cat = pd.DataFrame({
+        "id": ["cat", "cat_other_config", "shut", "shut_pass2"],
+        "msa_file": [msa] * 4, "msa_meta_id": [1, 2, 1, 1],
+        "slit_id": [-1, -1, 5, 9], "ra": [0.] * 4, "dec": [0.] * 4,
+        "match_method": ["catalogue", "catalogue", "shutters", "shutters"],
+        "source_id": [300, 300, 200, 200],
+        "msa_ra": [0.] * 4, "msa_dec": [0.] * 4})
+    pipe.slit_cat.index = ["x"] * 4
+
+    s2d = str(tmp_path / "s2d.fits")
+    hdul = fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU()])
+    hdul[0].header["MSAMETID"] = 1
+    hdul[0].header["MSAMETFL"] = msa
+    hdul[1].header.update(SLITID=5, SRCNAME="1234_300", SOURCEID=300)
+    hdul.writeto(s2d)
+
+    # Slitlet 5 in pass 1 and slitlet 9 in pass 2 were given source 300
+    components = {"1234_300": {(1, msa, 1, 5), (2, msa, 1, 9)}}
+    ids = pipe.s2d_input_sources(s2d, components)["id"]
+    assert sorted(ids) == ["cat", "shut"]

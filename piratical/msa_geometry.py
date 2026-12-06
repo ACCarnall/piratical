@@ -65,7 +65,7 @@ from astropy.table import Table
 __all__ = ["MSAShapeModel", "load_default_shape_model", "read_msa_tables",
            "get_calibrators", "learn_msa_shape_model",
            "fit_exposure_transforms", "match_to_open_shutters",
-           "combinable_observation_groups",
+           "combinable_observation_groups", "assign_primary_sources", "unify_slit_sources",
            "pointing_transforms", "fit_transform_to_polygons",
            "parse_s_region", "POSITION_ERROR_MAS",
            "OPEN_FRACTION_ROW", "OPEN_FRACTION_COL", "PITCH_ROW_MAS",
@@ -621,6 +621,168 @@ def _open_shutter_table(msa_path):
             "shutter_source_id", "slitlet_source_id", "background"]
 
     return shutters[cols].drop_duplicates(cols[:5])
+
+
+# ------------------------------------------------------ primary sources
+
+def _flag(values):
+    """ MSA file Y/N flag column as a stripped upper case str array. """
+    return np.char.upper(np.char.strip(np.asarray(
+        [v.decode() if isinstance(v, bytes) else str(v) for v in values])))
+
+
+def assign_primary_sources(metadata_id, slitlet_id, dither, source_id,
+                           background, primary, targets):
+    """ Choose the primary source of each slitlet in each dither, so that
+    the jwst pipeline processes the targets of interest as the slit's
+    source in every dither (nod) in which they're in the slitlet.
+
+    jwst takes each slit's source from the shutter flagged primary_source
+    for that dither. PIs often only flag a source as primary in some
+    dithers (another source, or none, being primary in the others), or
+    never (e.g. a second source in a long slitlet). In those dithers the
+    pipeline uses the other source's position for the point source path
+    loss and wavelength zero point corrections, and level 3 splits the
+    slitlet's exposures into separate products by source name.
+
+    A target is "in" a slitlet in a dither if a non-background shutter of
+    the slitlet lists it. A slitlet can only have one primary source per
+    dither, so slitlets containing several targets are processed in
+    several passes, with the n-th target primary in pass n. Targets that
+    are already primary in the most dithers go first.
+
+    Parameters
+    ----------
+    metadata_id, slitlet_id, dither, source_id, background, primary :
+        array-like, columns of the MSA file SHUTTER_INFO table (source_id
+        with virtual sources made positive, background and primary the
+        Y/N flags).
+
+    targets : set of (msa_metadata_id, source_id) tuples
+
+    Returns
+    -------
+    List of (rows, primary) per pass: indices of the rows to keep, in the
+    order to write them (each slitlet's primary shutter first, as jwst
+    takes the slit's shutter position from the first non-background
+    shutter it finds), and the new primary_source flags for those rows.
+    Pass 1 keeps every row, later passes only the slitlets and dithers in
+    which their target is present.
+    """
+
+    metadata_id = np.asarray(metadata_id).astype(np.int64)
+    slitlet_id = np.asarray(slitlet_id).astype(np.int64)
+    dither = np.asarray(dither).astype(np.int64)
+    source_id = np.asarray(source_id).astype(np.int64)
+    is_bkg = _flag(background) == "Y"
+    is_prim = _flag(primary) == "Y"
+
+    df = pd.DataFrame({"m": metadata_id, "sl": slitlet_id, "d": dither,
+                       "s": source_id, "bkg": is_bkg, "prim": is_prim})
+    df["target"] = [(m, s) in targets for m, s in zip(df["m"], df["s"])]
+
+    # Ordered list of the targets in each slitlet
+    present = df[df["target"] & ~df["bkg"]]
+    order = {}
+    for (m, sl), g in present.groupby(["m", "sl"]):
+        stats = []
+        for s, gs in g.groupby("s"):
+            n_prim = gs.loc[gs["prim"], "d"].nunique()
+            stats.append((-n_prim, -gs["d"].nunique(), s))
+        order[(m, sl)] = [s for _, _, s in sorted(stats)]
+
+    n_pass = max([len(v) for v in order.values()], default=1)
+
+    passes = []
+    for p in range(n_pass):
+        new_prim = is_prim.copy()
+        keep = np.ones(len(df), dtype=bool) if p == 0 else \
+            np.zeros(len(df), dtype=bool)
+
+        for (m, sl, d), idx in df.groupby(["m", "sl", "d"]).indices.items():
+            targets_here = order.get((m, sl), [])
+            if len(targets_here) <= p:
+                continue
+
+            t = targets_here[p]
+            rows = df.iloc[idx]
+            cand = idx[((rows["s"] == t) & ~rows["bkg"]).values]
+
+            if len(cand):
+                # Prefer the shutter already flagged for the target
+                flagged = cand[is_prim[cand]]
+                new_prim[idx] = False
+                new_prim[flagged[0] if len(flagged) else cand[0]] = True
+                keep[idx] = True
+            elif p == 0:
+                # Target not in the slitlet in this dither. If another
+                # target is primary, it's processed in its own pass, so
+                # treat the slitlet as background-only here
+                others = set(targets_here[1:])
+                if any(s in others for s in rows.loc[rows["prim"], "s"]):
+                    new_prim[idx] = False
+
+        rows = np.flatnonzero(keep)
+        rows = rows[np.argsort(~new_prim[rows], kind="stable")]
+        passes.append((rows, new_prim[rows]))
+
+    return passes
+
+
+def _is_real_source(name, source_id):
+    """ Whether a jwst slit source is a real source rather than a
+    background (BKG) or virtual (VRT) slitlet. """
+    name = str(name)
+    return (source_id is not None and int(source_id) > 0
+            and "_BKG" not in name and "_VRT" not in name)
+
+
+def unify_slit_sources(slit_keys, source_names, source_ids, source_aliases,
+                       source_types=None, targets=()):
+    """ Choose one source for the slits of each slitlet, so the level 3
+    pipeline (which groups slits by source name) makes one product per
+    slitlet rather than one per primary source when the primary source
+    changes between dithers.
+
+    slit_keys identify slitlets, e.g. (pass, msa_file, metadata_id,
+    slitlet_id), with one entry per slit per exposure. Only slits with a
+    real source (not background or virtual slitlets) and the same source
+    type (e.g. POINT or EXTENDED, which the pipeline calibrates in
+    different units) are given the same source. targets is a set of
+    (msa_file, metadata_id, source_id) for matched sources, with the key's
+    msa_file and metadata_id at positions 1 and 2: these are chosen if
+    present, otherwise the source of the most slits.
+
+    Returns a list with the (source_name, source_id, source_alias) of each
+    slit. """
+
+    n = len(slit_keys)
+    if source_types is None:
+        source_types = [None] * n
+    sources = list(zip(source_names, source_ids, source_aliases))
+    groups = [(k, t) if _is_real_source(name, sid) else None
+              for k, t, (name, sid, _) in zip(slit_keys, source_types, sources)]
+
+    counts = {}
+    for group, src in zip(groups, sources):
+        if group is not None:
+            group_counts = counts.setdefault(group, {})
+            group_counts[src] = group_counts.get(src, 0) + 1
+
+    targets = set(targets)
+    chosen = {}
+    for group, group_counts in counts.items():
+        key = group[0]
+
+        def rank(item):
+            (name, sid, alias), count = item
+            target = (key[1], key[2], int(sid)) in targets
+            return (not target, -count, str(name))
+
+        chosen[group] = min(group_counts.items(), key=rank)[0]
+
+    return [chosen[g] if g is not None else src
+            for g, src in zip(groups, sources)]
 
 
 # ------------------------------------------------- combining observations

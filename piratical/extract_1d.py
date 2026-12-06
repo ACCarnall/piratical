@@ -138,9 +138,11 @@ def predict_y_centroid(s2d_file, ra=None, dec=None, cal_dir="cal_files",
     pixels where the source is where the MSA file says.
 
     With ra/dec (e.g. a source found on the slit by matching to open
-    shutters), predicts the position of that sky position: the slit's
-    planned source position, plus the offset between the two sky
-    positions in the s2d WCS, in which header pointing errors cancel. For
+    shutters, or the MSA catalogue position of a matched source which
+    isn't the slit's own source), predicts the position of that sky
+    position: the slit's planned source position, plus the offset between
+    the two sky positions in the s2d WCS, in which header pointing errors
+    cancel. For
     background-only slitlets there's no planned source, so the sky
     position is mapped directly, after correcting for the header pointing
     error measured from the MSA astrometry (see header_pointing_offsets).

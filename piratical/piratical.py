@@ -5,6 +5,7 @@ import os
 import shutil
 import logging
 import contextlib
+import re
 import pandas as pd
 import warnings
 
@@ -17,12 +18,14 @@ import jwst.assign_wcs.util
 from jwst.pipeline import Detector1Pipeline
 from jwst.pipeline import Spec2Pipeline
 from jwst.pipeline import Spec3Pipeline
+from stdatamodels.jwst import datamodels
 
 from .plot_cutout import plot_cutout
 from .plot_spectrum import plot_spectrum
 from .extract_1d import extract_1d, predict_y_centroid
 from .msa_geometry import (match_to_open_shutters,
-                           combinable_observation_groups)
+                           combinable_observation_groups,
+                           assign_primary_sources, unify_slit_sources)
 from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_archival_objects,
                                     get_nirspec_msa_transforms,
@@ -512,6 +515,11 @@ class piratical_pipeline:
         cat_rows = self.matched["match_method"] == "catalogue"
         msametfl = self.matched["msametfl"].str.strip()
 
+        # MSA files (and metadata IDs) needing extra level 2 passes, by pass
+        self.extra_l2_passes = {}
+        for old_pass in glob.glob("rate_files/pass*/*_msa.fits"):
+            os.remove(old_pass)
+
         slit_cats = []
         for msa_file in self.req_msa_files:
             msa_file = msa_file.strip()
@@ -532,8 +540,11 @@ class piratical_pipeline:
 
                 # Slitlets containing sources matched to the MSA catalogue
                 m = self.matched[cat_rows & (msametfl == msa_file)]
+                targets = set(zip(m["msa_metadata_id"].astype(np.int64),
+                                  positive_source_ids(m["source_id"])))
                 wanted = [m[["ID_1", "RA_1", "DEC_1", "match_method",
-                             "id_msam_msafile"]].merge(
+                             "id_msam_msafile", "source_id", "RA_2",
+                             "DEC_2"]].merge(
                     shut_df.drop_duplicates(), on="id_msam_msafile")]
 
                 # Slitlets with input sources on their open shutters
@@ -541,7 +552,8 @@ class piratical_pipeline:
                 m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
                                       "slitlet_id": "slit_id"})
                 wanted.append(m[["ID_1", "RA_1", "DEC_1", "match_method",
-                                 "msa_meta_id", "slit_id"]])
+                                 "msa_meta_id", "slit_id", "source_id",
+                                 "RA_2", "DEC_2"]])
 
                 wanted = pd.concat(wanted, ignore_index=True)
                 wanted = wanted.drop_duplicates(["ID_1", "msa_meta_id",
@@ -565,7 +577,31 @@ class piratical_pipeline:
                 msam[2].data["source_id"] = positive_source_ids(
                     msam[2].data["source_id"])
 
-                msam.writeto("rate_files/" + msa_file, overwrite=True)
+                # Make the matched sources the primary source of their
+                # slitlets wherever they're in them, with extra level 2
+                # passes for slitlets containing several matched sources
+                shut = msam[2].data
+                passes = assign_primary_sources(
+                    shut["msa_metadata_id"], shut["slitlet_id"],
+                    shut["dither_point_index"], shut["source_id"],
+                    shut["background"], shut["primary_source"], targets)
+
+                full = msam[2].data.copy()
+                for p, (rows, primary) in enumerate(passes, start=1):
+                    data = full[rows]
+                    data["primary_source"] = np.where(primary, "Y", "N")
+                    msam[2].data = data
+
+                    if p == 1:
+                        msam.writeto("rate_files/" + msa_file,
+                                     overwrite=True)
+                        continue
+
+                    pass_dir = f"rate_files/pass{p}"
+                    os.makedirs(pass_dir, exist_ok=True)
+                    msam.writeto(f"{pass_dir}/{msa_file}", overwrite=True)
+                    self.extra_l2_passes.setdefault(p, {})[msa_file] = \
+                        set(np.unique(data["msa_metadata_id"]).tolist())
 
             slit_cats.append(wanted)
 
@@ -573,8 +609,12 @@ class piratical_pipeline:
         slit_cat = slit_cat.rename(columns={"ID_1": "id", "RA_1": "ra",
                                             "DEC_1": "dec"})
 
+        slit_cat = slit_cat.rename(columns={"RA_2": "msa_ra",
+                                            "DEC_2": "msa_dec"})
+
         self.slit_cat = slit_cat[["id", "msa_file", "msa_meta_id", "slit_id",
-                                  "ra", "dec", "match_method"]].copy()
+                                  "ra", "dec", "match_method", "source_id",
+                                  "msa_ra", "msa_dec"]].copy()
 
         self.slit_cat.index = (self.slit_cat["slit_id"].astype(str) + "_"
                                + self.slit_cat["msa_meta_id"].astype(str)
@@ -678,16 +718,22 @@ class piratical_pipeline:
             if download_mast_file(l2_asn_file, "rate_files", progress=False):
                 available.append(l2_asn_file)
 
-        print("\nPiratical: running level 2 pipeline...\n")
-
-        # Load up association files
+        # Load up association files, plus those for extra passes over
+        # exposures with several matched sources in one slitlet
         asc2_list = ["rate_files/" + file for file in available]
+
+        for f in self.uncal_files:
+            remove_files(f"cal_files/{f[:-11]}_p[0-9]*_*.fits")
+        asc2_list += self.extra_l2_associations(available)
+
+        print("\nPiratical: running level 2 pipeline...\n")
 
         # Run level 2 pipeline
         for i in range(len(asc2_list)):
             with warnings.catch_warnings(), quiet_pipeline_logs():
                 warnings.simplefilter("ignore")
-                print(i+1, "of", len(asc2_list), os.path.basename(asc2_list[i]))
+                print(i+1, "of", len(asc2_list),
+                      os.path.relpath(asc2_list[i], "rate_files"))
                 spec2 = Spec2Pipeline()
                 spec2.save_results = True
                 spec2.output_dir = "cal_files"
@@ -700,9 +746,61 @@ class piratical_pipeline:
         # remove s2d and x1d files from the cal_files directory
         for f in self.uncal_files:
             for suffix in ["s2d.fits", "x1d.fits"]:
-                path = f"cal_files/{f[:-10]}{suffix}"
-                if os.path.isfile(path):
-                    os.remove(path)
+                remove_files(f"cal_files/{f[:-10]}{suffix}")
+                remove_files(f"cal_files/{f[:-11]}_p[0-9]*_{suffix}")
+
+    def extra_l2_associations(self, l2_asn_files):
+        """ Level 2 associations for the extra passes made over exposures
+        whose MSA configuration has several matched sources in one
+        slitlet (see msa_geometry.assign_primary_sources). Pass n uses the
+        MSA file in rate_files/pass<n>, in which the n-th source of each
+        such slitlet is primary, and makes cal files named
+        <exposure>_p<n>_cal.fits. """
+
+        passes = getattr(self, "extra_l2_passes", {})
+        if not passes:
+            return []
+
+        exp = self.all_exp.drop_duplicates("fileSetName")
+        exp_config = dict(zip(exp["fileSetName"].str.strip(),
+                              zip(exp["msametfl"].str.strip(),
+                                  exp["msametid"].astype(int))))
+
+        asn_list = []
+        for p, configs in sorted(passes.items()):
+            pass_dir = f"rate_files/pass{p}"
+            remove_files(f"{pass_dir}/*_asn.json")
+
+            for asn_file in l2_asn_files:
+                with open("rate_files/" + asn_file) as f:
+                    asn = json.load(f)
+
+                product = asn["products"][0]
+                science = [m["expname"] for m in product["members"]
+                           if m["exptype"] == "science"]
+                if not science:
+                    continue
+                msa_file, metid = exp_config.get(
+                    "_".join(science[0].split("_")[:3]), (None, None))
+                if metid not in configs.get(msa_file, set()):
+                    continue
+
+                # The pass directory holds the pass's MSA file, which jwst
+                # looks for next to the association, and links to the
+                # exposures
+                for m in product["members"]:
+                    src = os.path.abspath("rate_files/" + m["expname"])
+                    dst = os.path.join(pass_dir, m["expname"])
+                    if os.path.exists(src) and not os.path.lexists(dst):
+                        os.symlink(src, dst)
+
+                product["name"] = product["name"] + f"_p{p}"
+                out = os.path.join(pass_dir, asn_file)
+                with open(out, "w") as f:
+                    json.dump(asn, f, indent=1)
+                asn_list.append(out)
+
+        return asn_list
 
     def run_l3_pipeline(self, delete_existing_outputs=False):
 
@@ -713,8 +811,11 @@ class piratical_pipeline:
         # Load up list of level 2b products - Not all cal files will have
         # been made in the previous step, so find the ones that do exist
         existing_cal_files = set(glob.glob("cal_files/*_cal.fits"))
-        cal_files = ["cal_files/" + i[:-10] + "cal.fits"
-                     for i in self.uncal_files]
+        cal_files = []
+        for i in self.uncal_files:
+            cal_files.append("cal_files/" + i[:-10] + "cal.fits")
+            # Extra level 2 passes (see extra_l2_associations)
+            cal_files += sorted(glob.glob(f"cal_files/{i[:-11]}_p[0-9]*_cal.fits"))
         cal_files = [f for f in dict.fromkeys(cal_files)
                      if f in existing_cal_files]
 
@@ -738,7 +839,10 @@ class piratical_pipeline:
         # Make level 3 association files
         remove_files("cal_files/*_spec3_asn.json")
 
+        self.l3_components = {}
         for key, members in groups.items():
+            self.l3_components[key] = self.unify_cal_sources(members)
+
             asn = {"asn_type": "spec3",
                    "asn_pool": "piratical",
                    "products": [{"name": key + "_{source_id}",
@@ -765,15 +869,13 @@ class piratical_pipeline:
                                    output_dir="s2d_files", save_results=True)
 
             s2d_files = glob.glob("s2d_files/jw*_s2d.fits")
+            group = os.path.basename(asc3_list[i])[:-len("_spec3_asn.json")]
 
             for file in s2d_files:
-                with fits.open(file) as hdul:
-                    ind = (str(hdul[1].header["SLITID"]) + "_"
-                           + str(hdul[0].header["MSAMETID"]) + "_"
-                           + str(hdul[0].header["MSAMETFL"]))
+                sources = self.s2d_input_sources(
+                    file, self.l3_components.get(group, {}))
 
-                if ind in self.slit_cat.index:
-                    sources = self.slit_cat.loc[[ind]].drop_duplicates("id")
+                if len(sources):
                     visit, label = os.path.basename(file).split("_")[:2]
 
                     for src in sources.itertuples():
@@ -786,7 +888,8 @@ class piratical_pipeline:
                         s2d_sources.append({
                             "s2d_file": os.path.basename(s2d_out_name),
                             "id": src.id, "ra": src.ra, "dec": src.dec,
-                            "match_method": src.match_method})
+                            "match_method": src.match_method,
+                            "msa_ra": src.msa_ra, "msa_dec": src.msa_dec})
 
                 os.remove(file)
 
@@ -796,12 +899,123 @@ class piratical_pipeline:
         # Record which input source each s2d file is for, keeping entries
         # for s2d files from previous runs which weren't remade this time
         s2d_sources = pd.DataFrame(s2d_sources, columns=[
-            "s2d_file", "id", "ra", "dec", "match_method"])
+            "s2d_file", "id", "ra", "dec", "match_method", "msa_ra",
+            "msa_dec"])
         if os.path.exists(S2D_SOURCES_FILE):
             old = pd.read_csv(S2D_SOURCES_FILE)
             old = old[~old["s2d_file"].isin(s2d_sources["s2d_file"])]
             s2d_sources = pd.concat([old, s2d_sources], ignore_index=True)
         s2d_sources.to_csv(S2D_SOURCES_FILE, index=False)
+
+    def unify_cal_sources(self, cal_files):
+        """ Give the slits of each slitlet in a level 3 group with real
+        sources of the same type the same source (see
+        msa_geometry.unify_slit_sources), editing the cal files
+        where needed, so the level 3 pipeline makes one product per slitlet
+        even if its primary source changes between dithers. Slitlets are
+        identified by (pass, MSA file, metadata ID, slitlet ID), where pass
+        is the level 2 pass (see extra_l2_associations).
+
+        Returns a dict of source name -> slitlets given that source. """
+
+        slits = []
+        for cal_file in cal_files:
+            name = os.path.basename(cal_file)
+            n_pass = re.search(r"_p(\d+)_cal\.fits$", name)
+            n_pass = int(n_pass.group(1)) if n_pass else 1
+
+            try:
+                hdul = fits.open("cal_files/" + name)
+            except OSError:
+                continue
+
+            with hdul:
+                msa_file = str(hdul[0].header.get("MSAMETFL", "")).strip()
+                metid = int(hdul[0].header.get("MSAMETID", -1))
+
+                for ext in hdul[1:]:
+                    if ext.name != "SCI" or "SLITID" not in ext.header:
+                        continue
+                    h = ext.header
+                    slits.append({
+                        "file": name, "slitlet_id": int(h["SLITID"]),
+                        "key": (n_pass, msa_file, metid, int(h["SLITID"])),
+                        "name": str(h.get("SRCNAME", "")),
+                        "sid": int(h.get("SOURCEID", -1)),
+                        "alias": str(h.get("SRCALIAS", "")),
+                        "type": str(h.get("SRCTYPE", ""))})
+
+        if not slits:
+            return {}
+
+        cat = self.slit_cat[self.slit_cat["match_method"] == "catalogue"]
+        targets = set(zip(cat["msa_file"], cat["msa_meta_id"].astype(int),
+                          cat["source_id"].astype(int)))
+
+        chosen = unify_slit_sources(
+            [s["key"] for s in slits], [s["name"] for s in slits],
+            [s["sid"] for s in slits], [s["alias"] for s in slits],
+            [s["type"] for s in slits], targets)
+
+        # Edit cal files where a slit's source changes
+        changes = {}
+        for s, new in zip(slits, chosen):
+            if new != (s["name"], s["sid"], s["alias"]):
+                changes.setdefault(s["file"], {})[s["slitlet_id"]] = new
+
+        for name, file_changes in changes.items():
+            path = "cal_files/" + name
+            with datamodels.open(path) as model:
+                for slit in model.slits:
+                    if slit.slitlet_id in file_changes:
+                        (slit.source_name, slit.source_id,
+                         slit.source_alias) = file_changes[slit.slitlet_id]
+                model.save(path + ".tmp.fits")
+            os.replace(path + ".tmp.fits", path)
+
+        components = {}
+        for s, (name, sid, alias) in zip(slits, chosen):
+            components.setdefault(name, set()).add(s["key"])
+
+        return components
+
+    def s2d_input_sources(self, s2d_file, components):
+        """ Input catalogue sources an s2d file from the level 3 pipeline is
+        for, using the slitlets that went into it (from unify_cal_sources):
+        sources matched to the MSA catalogue whose MSA source is the s2d's
+        source in one of those MSA configurations, and sources found on the
+        open shutters of one of those slitlets (in the first level 2 pass,
+        so they get one product per slitlet). """
+
+        with fits.open(s2d_file) as hdul:
+            name = str(hdul[1].header.get("SRCNAME", ""))
+            sid = int(hdul[1].header.get("SOURCEID", -1))
+            slit_key = (str(hdul[1].header["SLITID"]) + "_"
+                        + str(hdul[0].header["MSAMETID"]) + "_"
+                        + str(hdul[0].header["MSAMETFL"]).strip())
+
+        keys = components.get(name)
+        if not keys:
+            # Fall back on the slitlet of the first exposure
+            if slit_key in self.slit_cat.index:
+                return self.slit_cat.loc[[slit_key]].drop_duplicates("id")
+            return self.slit_cat.iloc[:0]
+
+        cat = self.slit_cat
+        configs = {(k[1], k[2]) for k in keys}
+        slitlets = {(k[1], k[2], k[3]) for k in keys if k[0] == 1}
+
+        config = list(zip(cat["msa_file"], cat["msa_meta_id"].astype(int)))
+        slitlet = list(zip(cat["msa_file"], cat["msa_meta_id"].astype(int),
+                           cat["slit_id"].astype(int)))
+
+        catalogue = ((cat["match_method"] == "catalogue").values
+                     & (cat["source_id"].astype(int) == sid).values
+                     & np.array([c in configs for c in config], dtype=bool))
+        shutters = ((cat["match_method"] == "shutters").values
+                    & np.array([s in slitlets for s in slitlet], dtype=bool))
+
+        return cat[catalogue | shutters].drop_duplicates("id")
 
     def combine_observation_groups(self, groups):
         """ Merge level 3 groups (one per visit and grating/filter) for
@@ -881,10 +1095,10 @@ class piratical_pipeline:
         expected spatial position of the source, rather than the brightest
         row, which picks up noise or neighbours when the source is faint.
 
-        Sources matched to the MSA catalogue use their planned position
-        in the shutter from the MSA file, sources matched by shutter
-        position use their input catalogue position relative to the
-        slit's planned source (see piratical.extract_1d.predict_y_centroid).
+        Sources matched to the MSA catalogue use their MSA catalogue
+        position, sources matched by shutter position their input catalogue
+        position, relative to the slit's planned source (see
+        piratical.extract_1d.predict_y_centroid).
         The fit can still move the centroid by up to y_tolerance pixels,
         as sources aren't always where the MSA file planned them. Falls
         back on the brightest row if no prediction can be made. """
@@ -895,12 +1109,15 @@ class piratical_pipeline:
             src = sources[sources["s2d_file"] == os.path.basename(s2d_file)]
             src = src.iloc[0] if len(src) else None
 
-        shutter_match = (src is not None
-                         and src["match_method"] == "shutters")
-
-        # Catalogue matches are the slit's own source, use its planned
-        # position, shutter matches use the input catalogue position
-        ra, dec = (src["ra"], src["dec"]) if shutter_match else (None, None)
+        # Shutter matches use their input catalogue position, catalogue
+        # matches the position of their MSA source, which may not be the
+        # s2d's own source (e.g. it shares a slitlet with another matched
+        # source), relative to the slit's planned source position
+        ra, dec = None, None
+        if src is not None and src["match_method"] == "shutters":
+            ra, dec = src["ra"], src["dec"]
+        elif src is not None and np.isfinite(src.get("msa_ra", np.nan)):
+            ra, dec = src["msa_ra"], src["msa_dec"]
 
         if not hasattr(self, "_extraction_transforms"):
             self._extraction_transforms = {}
