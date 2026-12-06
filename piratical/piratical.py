@@ -39,6 +39,7 @@ from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     download_mast_file, decode_bytes,
                                     positive_source_ids,
                                     get_current_l2_asn_files)
+from .detector_coverage import predict_detectors, DETECTORS
 
 MATCH_METHODS = ["catalogue", "shutters", "both"]
 
@@ -218,6 +219,15 @@ class piratical_pipeline:
         observations are processed separately, as before. Defaults to
         True.
 
+    skip_empty_detectors : bool, optional
+        Only download and reduce the detectors (NRS1/NRS2) of each MSA
+        exposure on which the spectra of its slits (in the cut down MSA
+        files) fall, predicted with the jwst pipeline's models of the
+        spectrograph (as the jwst pipeline would skip the others). Uses
+        both detectors where this can't be predicted (e.g. the reference
+        files aren't available) and for fixed slit mode exposures.
+        Defaults to True.
+
     make_cutouts : bool, optional
         Option to make cutouts showing slit locations for each source.
 
@@ -256,7 +266,8 @@ class piratical_pipeline:
                  force_rerun_l2=True, force_rerun_l3=True,
                  match_method="both", shutter_margin=0.,
                  shutter_error_margin=0., combine_observations=True,
-                 fixed_slits=True, fixed_slit_mode=True):
+                 fixed_slits=True, fixed_slit_mode=True,
+                 skip_empty_detectors=True):
 
         if match_method not in MATCH_METHODS:
             raise ValueError(f"match_method must be one of {MATCH_METHODS}")
@@ -267,6 +278,7 @@ class piratical_pipeline:
         self.combine_observations = combine_observations
         self.fixed_slits = fixed_slits
         self.fixed_slit_mode = fixed_slit_mode
+        self.skip_empty_detectors = skip_empty_detectors
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.gratings = gratings
@@ -340,6 +352,9 @@ class piratical_pipeline:
         self.req_l2_asn_files = list(dict.fromkeys(req_exp["asntable"].values))
 
         self.cut_down_msa_files()
+
+        if self.skip_empty_detectors:
+            self.drop_empty_detectors(req_exp)
 
     def get_input_catalogue_matches(self):
 
@@ -945,6 +960,48 @@ class piratical_pipeline:
                                + "_" + self.slit_cat["msa_file"].astype(str))
         self.slit_cat["ind"] = self.slit_cat.index.values
 
+    def drop_empty_detectors(self, req_exp):
+        """ Removes the detectors of MSA exposures on which none of the
+        slits in their cut down MSA files (including those for extra
+        level 2 passes) fall from self.uncal_files, so they aren't
+        downloaded or reduced (see detector_coverage.predict_detectors).
+        """
+
+        passes = getattr(self, "extra_l2_passes", {})
+        exp = req_exp.drop_duplicates("fileSetName")
+
+        keep, predictions = set(), {}
+        for fileset, msa_file, metid, grating, filt in zip(
+                exp["fileSetName"].str.strip(), exp["msametfl"],
+                exp["msametid"], exp["grating"], exp["filter-pupil"]):
+
+            msa_file = str(msa_file).strip()
+            detectors = None
+            if msa_file:  # not fixed slit mode
+                key = (msa_file, int(metid), str(grating).strip(),
+                       str(filt).strip())
+                if key not in predictions:
+                    files = ["rate_files/" + msa_file] + [
+                        f"rate_files/pass{p}/{msa_file}"
+                        for p, configs in sorted(passes.items())
+                        if key[1] in configs.get(msa_file, set())]
+                    predictions[key] = predict_detectors(
+                        files, key[1], key[2], key[3], int(msa_file[2:7]))
+                detectors = predictions[key]
+
+            if detectors is None:
+                detectors = DETECTORS
+
+            for detector in detectors:
+                keep.add(f"{fileset}_{detector.lower()}_uncal.fits")
+
+        n_all = len(self.uncal_files)
+        self.uncal_files = [f for f in self.uncal_files if f in keep]
+        print(f"\nPiratical: the spectra of the matched slits fall on "
+              f"{len(self.uncal_files)} of the {n_all} detector exposures "
+              f"(NRS1/NRS2), the others will be skipped. Set "
+              f"skip_empty_detectors=False to use them all.\n")
+
     def fixed_slit_matches_to_add(self, msa_file, matched):
         """ Per dither positions of the input sources in the fixed slits
         of an MSA file to add to it, for the fixed slit matches (rows of
@@ -1103,6 +1160,9 @@ class piratical_pipeline:
                                                progress=False)):
                     available.append(l2_asn_file)
 
+        # Only the detectors being reduced
+        available = [f for f in available if self.l2_asn_wanted(f)]
+
         # Load up association files, plus those for extra passes over
         # exposures with several matched sources in one slitlet
         asc2_list = ["rate_files/" + file for file in available]
@@ -1133,6 +1193,22 @@ class piratical_pipeline:
             for suffix in ["s2d.fits", "x1d.fits"]:
                 remove_files(f"cal_files/{f[:-10]}{suffix}")
                 remove_files(f"cal_files/{f[:-11]}_p[0-9]*_{suffix}")
+
+    def l2_asn_wanted(self, asn_file):
+        """ Whether a level 2 association file in rate_files is for one
+        of the detector exposures in self.uncal_files (an association
+        has one science exposure). """
+
+        with open("rate_files/" + asn_file) as f:
+            members = [m for p in json.load(f).get("products", [])
+                       for m in p.get("members", [])]
+
+        wanted = {f[:-len("_uncal.fits")] for f in self.uncal_files}
+        science = [m["expname"] for m in members
+                   if m["exptype"] == "science"]
+        return not science or any(
+            re.sub(r"_(uncal|rate)\.fits$", "", os.path.basename(e))
+            in wanted for e in science)
 
     def current_l2_asn_files(self, failed):
         """ Current names on MAST of the level 2 association files for the

@@ -28,6 +28,15 @@ DATA_DIR = os.environ.get("PIRATICAL_TEST_DATA",
                           os.path.expanduser("~/Documents/work/"
                                              "nirspec_pipeline"))
 CARNALL_DIR = os.path.join(DATA_DIR, "carnall2023b")
+
+
+@pytest.fixture(autouse=True)
+def no_detector_prediction(monkeypatch, request):
+    """ Detector prediction looks up reference files in CRDS, which can
+    need the network, so it's off (both detectors used) except in tests
+    marked uses_detector_prediction. """
+    if "uses_detector_prediction" not in request.keywords:
+        monkeypatch.setattr(pp, "predict_detectors", lambda *a, **k: None)
 MSA_FILE = os.path.join(DATA_DIR, "jw01212005001_01_msa.fits")
 
 needs_msa = pytest.mark.skipif(not os.path.exists(MSA_FILE),
@@ -1182,3 +1191,110 @@ def test_l2_asn_files_renamed_on_mast(tmp_path, monkeypatch):
     assert sorted(queried) == ["jw01286001001_11101_00001",
                                "jw01286001001_11101_00002"]
     assert sorted(ran) == ["new_00065_asn.json", "new_00066_asn.json"]
+
+
+# ------------------------------------------------------ detector prediction
+
+def test_drop_empty_detectors(tmp_path, monkeypatch, capsys):
+    """ Only the predicted detectors of MSA exposures are kept, using the
+    MSA files of all their level 2 passes, both where the prediction
+    fails, and both for fixed slit mode exposures. """
+    monkeypatch.chdir(tmp_path)
+    pipe = object.__new__(pp.piratical_pipeline)
+    req_exp = pd.DataFrame({
+        "fileSetName": ["jw00001001001_03101_00001",
+                        "jw00001001001_03101_00002",
+                        "jw00001001001_05101_00001",
+                        "jw00002001001_03101_00001",
+                        "jw00003001001_03101_00001"],
+        "msametfl": ["jw00001001001_01_msa.fits"] * 3
+        + ["jw00002001001_01_msa.fits", ""],
+        "msametid": [1, 1, 1, 2, 0],
+        "grating": ["PRISM", "PRISM", "G395H", "G140M", "G235M"],
+        "filter-pupil": ["CLEAR", "CLEAR", "F290LP", "F100LP", "F170LP"]})
+    pipe.uncal_files = [f"{f}_{d}_uncal.fits" for f in req_exp["fileSetName"]
+                        for d in ["nrs1", "nrs2"]]
+    pipe.extra_l2_passes = {2: {"jw00001001001_01_msa.fits": {1}}}
+
+    calls = []
+
+    def fake_predict(files, metid, grating, filt, program):
+        calls.append((tuple(files), metid, grating, filt, program))
+        return {"PRISM": {"NRS1"}, "G395H": {"NRS1", "NRS2"},
+                "G140M": None}[grating]
+
+    monkeypatch.setattr(pp, "predict_detectors", fake_predict)
+    pipe.drop_empty_detectors(req_exp)
+
+    assert pipe.uncal_files == [
+        "jw00001001001_03101_00001_nrs1_uncal.fits",
+        "jw00001001001_03101_00002_nrs1_uncal.fits",
+        "jw00001001001_05101_00001_nrs1_uncal.fits",
+        "jw00001001001_05101_00001_nrs2_uncal.fits",
+        "jw00002001001_03101_00001_nrs1_uncal.fits",
+        "jw00002001001_03101_00001_nrs2_uncal.fits",
+        "jw00003001001_03101_00001_nrs1_uncal.fits",
+        "jw00003001001_03101_00001_nrs2_uncal.fits"]
+
+    # One prediction per configuration and grating, with the pass files
+    assert len(calls) == 3
+    assert calls[0] == (("rate_files/jw00001001001_01_msa.fits",
+                         "rate_files/pass2/jw00001001001_01_msa.fits"),
+                        1, "PRISM", "CLEAR", 1)
+    assert calls[2][0] == ("rate_files/jw00002001001_01_msa.fits",)
+    assert "8 of the 10 detector exposures" in capsys.readouterr().out
+
+
+def test_l2_skips_associations_of_dropped_detectors(tmp_path, monkeypatch):
+    """ Level 2 associations whose science exposure is a detector that
+    isn't being reduced aren't run. """
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("rate_files")
+    pipe = object.__new__(pp.piratical_pipeline)
+    pipe.all_exp = pd.DataFrame({"fileSetName": ["jw00001001001_03101_00001"]
+                                 * 2, "asntable": ["a_asn.json",
+                                                   "b_asn.json"]})
+    pipe.uncal_files = ["jw00001001001_03101_00001_nrs1_uncal.fits"]
+    pipe.req_l2_asn_files = ["a_asn.json", "b_asn.json"]
+
+    def fake_download(filename, out_dir, **kwargs):
+        det = {"a_asn.json": "nrs1", "b_asn.json": "nrs2"}[filename]
+        members = [{"expname": f"jw00001001001_03101_0000{i}_{det}_rate.fits",
+                    "exptype": t} for i, t in [(1, "science"),
+                                               (2, "background")]]
+        with open(os.path.join(out_dir, filename), "w") as f:
+            json.dump({"products": [{"name": "x", "members": members}]}, f)
+        return True
+
+    ran = []
+
+    class FakeSpec2:
+        def run(self, asn):
+            ran.append(os.path.basename(asn))
+
+    monkeypatch.setattr(pp, "download_mast_file", fake_download)
+    monkeypatch.setattr(pp, "Spec2Pipeline", FakeSpec2)
+
+    pipe.run_l2_pipeline()
+    assert ran == ["a_asn.json"]
+
+
+HAINLINE_MSA = os.path.join(DATA_DIR, "hainline_114175", "rate_files",
+                            "jw01286001001_02_msa.fits")
+
+
+@pytest.mark.uses_detector_prediction
+@pytest.mark.skipif(not (os.path.exists(HAINLINE_MSA)
+                         and os.environ.get("CRDS_PATH")),
+                    reason="needs a cut down MSA file and a CRDS cache")
+def test_predict_detectors_fixed_slit():
+    """ The S400A1 fixed slit spectrum (centred in the dispersion
+    direction) is on NRS1 only for the prism and medium resolution
+    gratings, and spans both detectors for G395H. """
+    from piratical.detector_coverage import predict_detectors
+
+    for grating, filt, expected in [("PRISM", "CLEAR", {"NRS1"}),
+                                    ("G395M", "F290LP", {"NRS1"}),
+                                    ("G395H", "F290LP", {"NRS1", "NRS2"})]:
+        assert predict_detectors([HAINLINE_MSA], 155, grating, filt,
+                                 1286) == expected

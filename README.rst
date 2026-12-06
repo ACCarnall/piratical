@@ -36,6 +36,12 @@ The S200A1, S200A2, S400A1 and S200B1 fixed slits are open in every MSA exposure
 Fixed slit mode observations (e.g. program 2285) are also searched by default (``fixed_slit_mode=True``), whatever the ``match_method``. Their exposure list comes from a MAST query cached in ``NIRSpec_fixed_slit_exposures.fits``. Only the slits read out by each exposure's subarray are searched. The slits are placed on the sky using the planned target position in the primary slit, as the jwst pipeline does, the planned target offsets of the nods, and the slit rotation fitted to the slit outlines in MAST. The planned target position is good to ~20 mas after a target acquisition, otherwise the header pointing is good to a few tenths of an arcsec (``astrometry`` and ``position_error_mas`` columns, as for shutter matches). Single-pointing visits where the slit rotation can't be determined unambiguously (~7% of fixed slit exposures) are skipped. Matches are saved to ``<catalogue>_fixed_slit_mode_matches.fits`` and give one 2D spectrum per slit and visit, named e.g. ``2285_target_G235M_jw02285002001_s2d.fits``.
 
 
+Skipping empty detectors
+------------------------
+
+Once the MSA files are cut down to your matched sources, the spectra often only fall on one of the two detectors (e.g. prism spectra of sources away from the edge of the MSA all land on NRS1). By default (``skip_empty_detectors=True``) piratical predicts which detectors each MSA exposure's spectra fall on, using the jwst pipeline's own models of the spectrograph from the CRDS reference files (with a 20 pixel margin, as the grating wheel position measured in each exposure isn't known before it's downloaded), and doesn't download or reduce the others, which the jwst pipeline would skip anyway. Both detectors are used where this can't be predicted (e.g. the reference files can't be found) and for fixed slit mode exposures.
+
+
 1D extraction
 -------------
 
