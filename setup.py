@@ -10,7 +10,7 @@ with open(path.join(here, 'README.rst'), encoding='utf-8') as f:
 setup(
     name='piratical',
 
-    version='0.4.2',
+    version='0.5',
 
     description='Plunder spectra from the JWST NIRSpec archive',
 
@@ -25,6 +25,8 @@ setup(
     packages=["piratical"],
 
     include_package_data=True,
+
+    package_data={"piratical": ["data/*.json"]},
 
     install_requires=["numpy", "pandas", "astropy", "matplotlib",
                       "scipy", "mastquery", "jwst", "requests"],

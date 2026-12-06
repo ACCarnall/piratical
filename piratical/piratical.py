@@ -20,11 +20,19 @@ from jwst.pipeline import Spec3Pipeline
 
 from .plot_cutout import plot_cutout
 from .plot_spectrum import plot_spectrum
-from .extract_1d import extract_1d
+from .extract_1d import extract_1d, predict_y_centroid
+from .msa_geometry import (match_to_open_shutters,
+                           combinable_observation_groups)
 from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_archival_objects,
+                                    get_nirspec_msa_transforms,
                                     download_mast_file, decode_bytes,
                                     positive_source_ids)
+
+MATCH_METHODS = ["catalogue", "shutters", "both"]
+
+# Table mapping each output s2d file to its input catalogue source
+S2D_SOURCES_FILE = "s2d_files/s2d_sources.csv"
 
 # Default filter for each grating. Data taken with any other filter (i.e.
 # G140M/H + F070LP) gets the filter added to its grating label so it is kept
@@ -93,9 +101,53 @@ class piratical_pipeline:
         Defaults to all, but can be set to a list of program numbers, e.g.,
         ["3543", "4233"].
 
+    match_method : str, optional
+        How to decide which input sources were observed. "catalogue"
+        (default) matches input sources to the sources listed in the MSA
+        files of each program within match_radius. "shutters" instead
+        tests whether input sources fell on open shutters in each exposure,
+        whether or not they were listed in the MSA file, so also finds
+        sources observed serendipitously (e.g. in background shutters or
+        next to the intended target). "both" combines the two, preferring
+        the catalogue match where a source is found by both methods. See
+        piratical.msa_geometry for how shutter positions are computed.
+
     match_radius : float, optional
         Radius within which to match input catalogue sources to NIRSpec
-        sources in arcseconds. Default value is 0.2 arcsec.
+        sources in arcseconds. Default value is 0.2 arcsec. Only used if
+        match_method is "catalogue" or "both".
+
+    shutter_margin : float, optional
+        For match_method "shutters" or "both", how far (in arcsec) inside
+        the open area of a shutter a source must be to count as observed.
+        Defaults to 0: any position inside the best estimate of the open
+        area matches. Positive values are stricter, negative values also
+        accept sources just behind the shutter bars (e.g. -0.03 to allow
+        for extended sources or catalogue offsets). Input catalogue
+        astrometry should be on the same frame as the MSA design
+        catalogues, offsets of ~0.05 arcsec are common between catalogues.
+
+    shutter_error_margin : float, optional
+        Number of position errors added to shutter_margin. Shutter
+        positions are known to ~3 mas for exposures with listed sources to
+        calibrate against, ~25 mas if another exposure in the same visit
+        is calibrated and ~175 mas from header pointing alone. Defaults to
+        0, which ignores this uncertainty. Positive values (e.g. 1) are
+        stricter, mainly rejecting less certain matches in exposures
+        without calibrators; negative values are more lenient. The
+        astrometry and position_error_mas columns of the shutter matches
+        table record which applies to each match.
+
+    combine_observations : bool, optional
+        Combine observations of the same sources in the same
+        grating/filter into one 2D spectrum where possible, e.g. where a
+        program split one pointing across several observations. The level
+        3 pipeline combines exposures by source, so this is only done for
+        observations from the same program with the same roll angle (to
+        within 1 degree), where source IDs they share refer to the same
+        objects and background slitlet numbers don't clash. Other
+        observations are processed separately, as before. Defaults to
+        True.
 
     make_cutouts : bool, optional
         Option to make cutouts showing slit locations for each source.
@@ -132,8 +184,17 @@ class piratical_pipeline:
                  skip_l1_pipeline=False, gratings="all", programs="all",
                  match_radius=0.2, make_cutouts=False, cutout_bg_path=None,
                  cutout_programs="all", force_rerun_l1=False,
-                 force_rerun_l2=True, force_rerun_l3=True):
+                 force_rerun_l2=True, force_rerun_l3=True,
+                 match_method="catalogue", shutter_margin=0.,
+                 shutter_error_margin=0., combine_observations=True):
 
+        if match_method not in MATCH_METHODS:
+            raise ValueError(f"match_method must be one of {MATCH_METHODS}")
+
+        self.match_method = match_method
+        self.shutter_margin = shutter_margin
+        self.shutter_error_margin = shutter_error_margin
+        self.combine_observations = combine_observations
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.gratings = gratings
@@ -180,6 +241,10 @@ class piratical_pipeline:
         self.all_obj = get_nirspec_archival_objects(
             force_mast_update=force_mast_update, all_exp=self.all_exp)
 
+        if self.match_method != "catalogue":
+            self.transforms = get_nirspec_msa_transforms(
+                self.all_exp, force_update=force_mast_update)
+
         self.get_input_catalogue_matches()
 
         # Figure out what uncal/rate, msa and l2_asn files are needed
@@ -202,38 +267,37 @@ class piratical_pipeline:
 
     def get_input_catalogue_matches(self):
 
-        # Match with exposure table to find exposures object is in
         cat = self.catalogue.to_pandas()
         cat = cat.rename(columns={"ID": "ID_1", "RA": "RA_1", "DEC": "DEC_1"})
 
-        all_obj = self.all_obj.rename(columns={"ra": "RA_2", "dec": "DEC_2"})
+        tables = []
+        if self.match_method in ["catalogue", "both"]:
+            tables.append(self.get_source_catalogue_matches(cat))
 
-        pos_cat = SkyCoord(ra=np.array(cat['RA_1'])*u.degree,
-                           dec=np.array(cat['DEC_1'])*u.degree)
+        if self.match_method in ["shutters", "both"]:
+            shutter_matched = self.get_shutter_matches(cat)
 
-        pos_all_obj = SkyCoord(ra=np.array(all_obj['RA_2'])*u.degree,
-                               dec=np.array(all_obj['DEC_2'])*u.degree)
+            # Where a source is matched by both methods in the same MSA
+            # configuration, keep the catalogue match
+            if tables:
+                done = set(zip(tables[0]["ID_1"],
+                               tables[0]["msa_file_met_id"].str.strip()))
+                keep = [k not in done for k in
+                        zip(shutter_matched["ID_1"],
+                            shutter_matched["msa_file_met_id"])]
+                shutter_matched = shutter_matched[keep]
 
-        search = pos_all_obj.search_around_sky(pos_cat,
-                                               self.match_radius*u.arcsec)
-        idx_cat, idx_obj, d2d, d3d = search
+            tables.append(shutter_matched)
 
-        # tile input catalogue according to its repeating indices in idx_cat
-        cat_dupe = cat.iloc[idx_cat, :]
-
-        # select from the all obj catalogue according to the idx_obj order
-        all_obj_dupe = all_obj.iloc[idx_obj, :]
-
-        # merge the two
-        matched = pd.concat([cat_dupe.reset_index(drop=True),
-                             all_obj_dupe.reset_index(drop=True)], axis=1)
-
-        matched["separation"] = d2d.arcsec
+        matched = pd.concat(tables, ignore_index=True)
 
         if len(matched) == 0:
-            raise Exception("No NIRSpec MSA observations found within "
-                            + f"{self.match_radius} arcsec of any input "
-                            + "catalogue source.")
+            if self.match_method == "catalogue":
+                raise Exception("No NIRSpec MSA observations found within "
+                                + f"{self.match_radius} arcsec of any input "
+                                + "catalogue source.")
+            raise Exception("No NIRSpec MSA observations found for any "
+                            "input catalogue source.")
 
         if self.gratings != "all":
             grating_mask = np.isin(matched["grating"].astype('str'),
@@ -265,6 +329,14 @@ class piratical_pipeline:
         matched["unique"] = (self.matched["source_id"].astype(str).values
                              + "_" + filebase.str[0].values + "_"
                              + self.matched["grating"].astype(str).values)
+
+        # Shutter matches may share a source_id (e.g. 0 for background
+        # slitlets), so also distinguish them by input ID and slitlet
+        shutter_rows = (self.matched["match_method"] == "shutters").values
+        matched.loc[shutter_rows, "unique"] = (
+            matched.loc[shutter_rows, "unique"] + "_"
+            + matched.loc[shutter_rows, "ID_1"].astype(str) + "_"
+            + matched.loc[shutter_rows, "slitlet_id"].astype(str))
 
         matched = matched.drop_duplicates(subset="unique")
 
@@ -335,34 +407,146 @@ class piratical_pipeline:
               + "has been saved to", out_cat_name, "To download and reduce "
               + "the corresponding data, execute the run_pipeline() method.\n")
 
+    def get_source_catalogue_matches(self, cat):
+        """ Match input sources to sources listed in the MSA files. """
+
+        all_obj = self.all_obj.rename(columns={"ra": "RA_2", "dec": "DEC_2"})
+
+        pos_cat = SkyCoord(ra=np.array(cat['RA_1'])*u.degree,
+                           dec=np.array(cat['DEC_1'])*u.degree)
+
+        pos_all_obj = SkyCoord(ra=np.array(all_obj['RA_2'])*u.degree,
+                               dec=np.array(all_obj['DEC_2'])*u.degree)
+
+        search = pos_all_obj.search_around_sky(pos_cat,
+                                               self.match_radius*u.arcsec)
+        idx_cat, idx_obj, d2d, d3d = search
+
+        # tile input catalogue according to its repeating indices in idx_cat
+        cat_dupe = cat.iloc[idx_cat, :]
+
+        # select from the all obj catalogue according to the idx_obj order
+        all_obj_dupe = all_obj.iloc[idx_obj, :]
+
+        # merge the two
+        matched = pd.concat([cat_dupe.reset_index(drop=True),
+                             all_obj_dupe.reset_index(drop=True)], axis=1)
+
+        matched["separation"] = d2d.arcsec
+        matched["match_method"] = "catalogue"
+        matched["slitlet_id"] = -1
+
+        return matched
+
+    def get_shutter_matches(self, cat):
+        """ Find input sources which fell on open MSA shutters. """
+
+        hits = match_to_open_shutters(
+            cat["RA_1"].values, cat["DEC_1"].values, self.transforms,
+            margin_mas=1000.*self.shutter_margin,
+            error_margin=self.shutter_error_margin,
+            ids=np.arange(len(cat)))
+
+        # Save the full table, one row per source per exposure
+        out = hits.copy()
+        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
+        out = out.drop(columns=["input_index"])
+        self.shutter_matches = out
+        out_name = (os.path.basename(self.catalogue_name)
+                    .replace(".fits", "") + "_shutter_matches.fits")
+        Table.from_pandas(out).write(out_name, overwrite=True)
+
+        tr = self.transforms
+        ok = tr["fit_ok"].astype(bool)
+        configs = tr["msa_file"].astype(str) + "_" + tr["msa_metadata_id"].astype(str)
+        n_failed = int((~ok & ~configs.isin(set(configs[ok]))).sum())
+        counts = hits.drop_duplicates(["input_index", "astrometry"])
+        counts = counts.groupby("astrometry")["input_index"].nunique()
+        print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
+              f"fall on open shutters, see {out_name} (by astrometry: "
+              f"{counts.to_dict()}). {n_failed} of {len(tr)} archival "
+              "exposures have no astrometry and could not be tested.")
+
+        # One row per input source per slitlet per MSA configuration
+        keys = ["input_index", "msa_file", "msa_metadata_id", "slitlet_id"]
+        hits = hits.groupby(keys, as_index=False).agg(
+            n_dithers=("dither_point_index", "nunique"),
+            edge_distance_mas=("edge_distance_mas", "max"),
+            position_error_mas=("position_error_mas", "min"),
+            slitlet_source_id=("slitlet_source_id", "first"))
+
+        hits["msa_file_met_id"] = (hits["msa_file"].str.strip() + "_"
+                                   + hits["msa_metadata_id"].astype(str))
+
+        exp_cols = ["fileSetName", "grating", "title", "proposal_pi",
+                    "filter-pupil", "msa_file_met_id", "msametfl",
+                    "asntable"]
+        exp = self.all_exp[exp_cols].copy()
+        exp["msa_file_met_id"] = exp["msa_file_met_id"].str.strip()
+
+        matched = hits.merge(exp, on="msa_file_met_id", how="inner")
+
+        cat_rows = cat.iloc[matched["input_index"].values]
+        matched = pd.concat([cat_rows.reset_index(drop=True),
+                             matched.reset_index(drop=True)], axis=1)
+
+        matched["source_id"] = matched["slitlet_source_id"]
+        matched["program"] = matched["msa_file"].str[2:7].astype(int)
+        matched["RA_2"] = np.nan
+        matched["DEC_2"] = np.nan
+        matched["separation"] = np.nan
+        matched["match_method"] = "shutters"
+
+        return matched.drop(columns=["input_index", "slitlet_source_id"])
+
     def cut_down_msa_files(self):
         """ Removes unnecessary slits from MSA files and copies them over to
         the rate_files directory. Also generates the slit_cat which gives the
         input catalogue ID corresponding to each slit in the MSA files. """
 
-        msa_files = self.req_msa_files
-
-        input_ids = []
-        input_msa_files = []
-        input_msa_meta_ids = []
-        input_slit_ids = []
-
         self.matched["id_msam_msafile"] = (
             self.matched["source_id"].astype(str).values + "_"
             + self.matched["msa_metadata_id"].astype(str).values
-            + "_" + self.matched["msametfl"].values)
+            + "_" + self.matched["msametfl"].str.strip().values)
 
-        for i in range(len(msa_files)):
+        cat_rows = self.matched["match_method"] == "catalogue"
+        msametfl = self.matched["msametfl"].str.strip()
 
-            # Chop the msa files down to just the slitlets we want
-            with fits.open("msa_files/" + msa_files[i]) as msam:
+        slit_cats = []
+        for msa_file in self.req_msa_files:
+            msa_file = msa_file.strip()
+
+            with fits.open("msa_files/" + msa_file) as msam:
                 shut = msam[2].data
 
                 source_ids = positive_source_ids(shut["source_id"])
 
                 unique = (source_ids.astype(str).astype(object) + "_"
                           + shut["msa_metadata_id"].astype(str).astype(object)
-                          + "_" + msa_files[i])
+                          + "_" + msa_file)
+
+                shut_df = pd.DataFrame({
+                    "id_msam_msafile": unique.astype(str),
+                    "msa_meta_id": shut["msa_metadata_id"].astype(np.int64),
+                    "slit_id": shut["slitlet_id"].astype(np.int64)})
+
+                # Slitlets containing sources matched to the MSA catalogue
+                m = self.matched[cat_rows & (msametfl == msa_file)]
+                wanted = [m[["ID_1", "RA_1", "DEC_1", "match_method",
+                             "id_msam_msafile"]].merge(
+                    shut_df.drop_duplicates(), on="id_msam_msafile")]
+
+                # Slitlets with input sources on their open shutters
+                m = self.matched[~cat_rows & (msametfl == msa_file)]
+                m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
+                                      "slitlet_id": "slit_id"})
+                wanted.append(m[["ID_1", "RA_1", "DEC_1", "match_method",
+                                 "msa_meta_id", "slit_id"]])
+
+                wanted = pd.concat(wanted, ignore_index=True)
+                wanted = wanted.drop_duplicates(["ID_1", "msa_meta_id",
+                                                 "slit_id"])
+                wanted["msa_file"] = msa_file
 
                 newcol = fits.Column(name="id_msam_msafile", format="200A",
                                      array=unique.astype(str))
@@ -371,44 +555,26 @@ class piratical_pipeline:
                     fits.ColDefs([newcol]) + msam[2].columns,
                     name="SHUTTER_INFO")
 
-                mask = np.isin(msam[2].data["id_msam_msafile"],
-                               self.matched["id_msam_msafile"].values)
-
-                slit_ids = np.unique(msam[2].data["slitlet_id"][mask])
-                mask2 = np.isin(msam[2].data["slitlet_id"], slit_ids)
-                msam[2].data = msam[2].data[mask2]
+                keys = set(zip(wanted["msa_meta_id"], wanted["slit_id"]))
+                mask = [k in keys for k in
+                        zip(msam[2].data["msa_metadata_id"],
+                            msam[2].data["slitlet_id"])]
+                msam[2].data = msam[2].data[np.array(mask, dtype=bool)]
 
                 # Fix virtual object IDs
                 msam[2].data["source_id"] = positive_source_ids(
                     msam[2].data["source_id"])
 
-                shut = msam[2].data
-                msametid = shut["msa_metadata_id"]
+                msam.writeto("rate_files/" + msa_file, overwrite=True)
 
-                for slit_id in slit_ids:
-                    for metid in np.unique(msametid):
+            slit_cats.append(wanted)
 
-                        # Mask for this msa meta id within this slit
-                        s_mask = ((shut["slitlet_id"] == slit_id)
-                                  & (msametid == metid))
+        slit_cat = pd.concat(slit_cats, ignore_index=True)
+        slit_cat = slit_cat.rename(columns={"ID_1": "id", "RA_1": "ra",
+                                            "DEC_1": "dec"})
 
-                        g_mask = np.isin(self.matched["id_msam_msafile"].values,
-                                         shut["id_msam_msafile"][s_mask])
-
-                        in_ids = np.unique(self.matched["ID_1"].values[g_mask])
-
-                        for in_id in in_ids:
-                            input_ids.append(in_id)
-                            input_msa_files.append(msa_files[i])
-                            input_msa_meta_ids.append(metid)
-                            input_slit_ids.append(slit_id)
-
-                msam.writeto("rate_files/" + msa_files[i], overwrite=True)
-
-        self.slit_cat = pd.DataFrame({"id": input_ids,
-                                      "msa_file": input_msa_files,
-                                      "msa_meta_id": input_msa_meta_ids,
-                                      "slit_id": input_slit_ids})
+        self.slit_cat = slit_cat[["id", "msa_file", "msa_meta_id", "slit_id",
+                                  "ra", "dec", "match_method"]].copy()
 
         self.slit_cat.index = (self.slit_cat["slit_id"].astype(str) + "_"
                                + self.slit_cat["msa_meta_id"].astype(str)
@@ -509,7 +675,7 @@ class piratical_pipeline:
 
         available = []
         for l2_asn_file in l2_asn_files:
-            if download_mast_file(l2_asn_file, "rate_files"):
+            if download_mast_file(l2_asn_file, "rate_files", progress=False):
                 available.append(l2_asn_file)
 
         print("\nPiratical: running level 2 pipeline...\n")
@@ -566,6 +732,9 @@ class piratical_pipeline:
             key = visit + "_" + grating_label(grating, filt)
             groups.setdefault(key, []).append(os.path.basename(cal_file))
 
+        if getattr(self, "combine_observations", True):
+            groups = self.combine_observation_groups(groups)
+
         # Make level 3 association files
         remove_files("cal_files/*_spec3_asn.json")
 
@@ -587,6 +756,7 @@ class piratical_pipeline:
 
         # Run level 3 pipeline
         self.l3_output_s2d_files = []
+        s2d_sources = []
         for i in range(len(asc3_list)):
             with warnings.catch_warnings(), quiet_pipeline_logs():
                 warnings.simplefilter("ignore")
@@ -603,21 +773,72 @@ class piratical_pipeline:
                            + str(hdul[0].header["MSAMETFL"]))
 
                 if ind in self.slit_cat.index:
-                    input_ids = np.unique(self.slit_cat.loc[[ind], "id"])
+                    sources = self.slit_cat.loc[[ind]].drop_duplicates("id")
                     visit, label = os.path.basename(file).split("_")[:2]
 
-                    for input_id in input_ids:
+                    for src in sources.itertuples():
                         s2d_out_name = self.unique_s2d_name(
-                            f"s2d_files/{str(input_id).strip()}_{label}_"
+                            f"s2d_files/{str(src.id).strip()}_{label}_"
                             + f"{visit}_s2d.fits")
 
                         shutil.copy(file, s2d_out_name)
                         self.l3_output_s2d_files.append(s2d_out_name)
+                        s2d_sources.append({
+                            "s2d_file": os.path.basename(s2d_out_name),
+                            "id": src.id, "ra": src.ra, "dec": src.dec,
+                            "match_method": src.match_method})
 
                 os.remove(file)
 
             for suffix in ["crf", "x1d", "cal"]:
                 remove_files(f"s2d_files/*{suffix}.fits")
+
+        # Record which input source each s2d file is for, keeping entries
+        # for s2d files from previous runs which weren't remade this time
+        s2d_sources = pd.DataFrame(s2d_sources, columns=[
+            "s2d_file", "id", "ra", "dec", "match_method"])
+        if os.path.exists(S2D_SOURCES_FILE):
+            old = pd.read_csv(S2D_SOURCES_FILE)
+            old = old[~old["s2d_file"].isin(s2d_sources["s2d_file"])]
+            s2d_sources = pd.concat([old, s2d_sources], ignore_index=True)
+        s2d_sources.to_csv(S2D_SOURCES_FILE, index=False)
+
+    def combine_observation_groups(self, groups):
+        """ Merge level 3 groups (one per visit and grating/filter) for
+        observations of the same program which can be combined, e.g. one
+        pointing split across several observations. See
+        msa_geometry.combinable_observation_groups for the checks made.
+        Merged groups are named by their visits joined with "+". """
+
+        if "msametfl" not in self.all_exp.columns:
+            return groups
+
+        exp_msa = self.all_exp.drop_duplicates("fileSetName")
+        exp_msa = dict(zip(exp_msa["fileSetName"].str.strip(),
+                           exp_msa["msametfl"].str.strip()))
+
+        # Only groups with the same grating/filter can be combined
+        by_label = {}
+        for key, members in groups.items():
+            visit, label = key.split("_", 1)
+            msa_files = sorted({exp_msa.get("_".join(m.split("_")[:3]))
+                                for m in members} - {None})
+            by_label.setdefault(label, {})[key] = msa_files
+
+        merged = {}
+        for label, observations in by_label.items():
+            if len(observations) == 1:
+                for key in observations:
+                    merged[key] = groups[key]
+                continue
+
+            for group in combinable_observation_groups(
+                    observations, msa_dir="msa_files", kept_dir="rate_files"):
+                key = ("+".join(k.split("_", 1)[0] for k in sorted(group))
+                       + "_" + label)
+                merged[key] = sorted(m for k in group for m in groups[k])
+
+        return merged
 
     def unique_s2d_name(self, s2d_out_name):
         """ Outputs from previous runs are overwritten, but if two products
@@ -652,8 +873,44 @@ class piratical_pipeline:
         for s2d_file in sorted(s2d_file_list):
             with warnings.catch_warnings(), quiet_pipeline_logs():
                 warnings.simplefilter("ignore")
-                self.extract_1d(s2d_file)
+                self.extract_1d(s2d_file, **self.extraction_guess(s2d_file))
                 self.make_plot(s2d_file)
+
+    def extraction_guess(self, s2d_file):
+        """ Initial guess for the 1D extraction of an s2d file: the
+        expected spatial position of the source, rather than the brightest
+        row, which picks up noise or neighbours when the source is faint.
+
+        Sources matched to the MSA catalogue use their planned position
+        in the shutter from the MSA file, sources matched by shutter
+        position use their input catalogue position relative to the
+        slit's planned source (see piratical.extract_1d.predict_y_centroid).
+        The fit can still move the centroid by up to y_tolerance pixels,
+        as sources aren't always where the MSA file planned them. Falls
+        back on the brightest row if no prediction can be made. """
+
+        src = None
+        if os.path.exists(S2D_SOURCES_FILE):
+            sources = pd.read_csv(S2D_SOURCES_FILE)
+            src = sources[sources["s2d_file"] == os.path.basename(s2d_file)]
+            src = src.iloc[0] if len(src) else None
+
+        shutter_match = (src is not None
+                         and src["match_method"] == "shutters")
+
+        # Catalogue matches are the slit's own source, use its planned
+        # position, shutter matches use the input catalogue position
+        ra, dec = (src["ra"], src["dec"]) if shutter_match else (None, None)
+
+        if not hasattr(self, "_extraction_transforms"):
+            self._extraction_transforms = {}
+
+        y = predict_y_centroid(s2d_file, ra, dec,
+                               transforms=self._extraction_transforms)
+        if not np.isfinite(y):
+            return {}
+
+        return {"y_centroid": y}
 
     def extract_1d(self, s2d_file, **kwargs):
         """ Redo the 1D extraction for one s2d file, keyword arguments

@@ -6,12 +6,18 @@ import numpy as np
 import pandas as pd
 import requests
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    tqdm = None
+
 from astropy.table import Table
 from astropy.time import Time
 
 __all__ = ["get_nirspec_archival_exposures", "get_nirspec_archival_objects",
            "merge_msa_files", "download_mast_file", "decode_bytes",
-           "positive_source_ids", "VIRTUAL_ID_OFFSET"]
+           "positive_source_ids", "VIRTUAL_ID_OFFSET",
+           "get_nirspec_msa_transforms"]
 
 MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
 
@@ -47,13 +53,14 @@ def decode_bytes(df):
     return df
 
 
-def download_mast_file(filename, out_dir, timeout=60):
+def download_mast_file(filename, out_dir, timeout=60, progress=True):
     """ Download a JWST product from MAST to out_dir/filename.
 
     The file is written to a temporary .part file which is only renamed once
     the download completes, so interrupted downloads are never mistaken for
     complete files. Returns True on success, False (with a warning) on
-    failure. Files that already exist are not re-downloaded. """
+    failure. Files that already exist are not re-downloaded. Shows a
+    progress bar if progress=True and tqdm is installed. """
 
     out_path = os.path.join(out_dir, filename)
 
@@ -67,9 +74,20 @@ def download_mast_file(filename, out_dir, timeout=60):
                           params={"uri": "mast:JWST/product/" + filename},
                           stream=True, timeout=timeout) as r:
             r.raise_for_status()
-            with open(part_path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=2**20):
-                    f.write(chunk)
+            size = int(r.headers.get("Content-Length", 0)) or None
+            bar = None
+            if progress and tqdm is not None:
+                bar = tqdm(total=size, unit="B", unit_scale=True,
+                           unit_divisor=1024, desc=filename, leave=True)
+            try:
+                with open(part_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=2**20):
+                        f.write(chunk)
+                        if bar is not None:
+                            bar.update(len(chunk))
+            finally:
+                if bar is not None:
+                    bar.close()
 
     except (requests.RequestException, OSError) as err:
         warnings.warn(f"Piratical: failed to download {filename}: {err}")
@@ -240,3 +258,174 @@ def get_nirspec_archival_objects(force_mast_update=False, all_exp=None):
     all_obj = Table.read("NIRSpec_all_objects.fits").to_pandas()
 
     return decode_bytes(all_obj)
+
+
+MAST_INVOKE_URL = "https://mast.stsci.edu/api/v0/invoke"
+
+
+def get_mast_s_regions(msa_files, timeout=180, page_size=500):
+    """ Query MAST for the slitlet outlines (s_region) of every level 2b cal
+    product taken with the given MSA files. Returns a DataFrame with columns
+    fileSetName, msametfl, msametid, patt_num and s_region, or None if the
+    query fails. The outlines are ~10 kB per detector per exposure. """
+
+    import json
+
+    by_program = {}
+    for f in msa_files:
+        by_program.setdefault(f[2:7].lstrip("0"), []).append(f)
+
+    rows = []
+    for program, files in by_program.items():
+        page = 1
+        while True:
+            request = {
+                "service": "Mast.Jwst.Filtered.Nirspec", "format": "json",
+                "pagesize": page_size, "page": page,
+                "params": {
+                    "columns": "fileSetName,msametfl,msametid,patt_num,"
+                               "s_region",
+                    "filters": [
+                        {"paramName": "program", "values": [program]},
+                        {"paramName": "productLevel", "values": ["2b"]},
+                        {"paramName": "msametfl", "values": files},
+                        {"paramName": "filename", "values": [],
+                         "freeText": "%_cal.fits"}]}}
+            try:
+                r = requests.post(MAST_INVOKE_URL,
+                                  data={"request": json.dumps(request)},
+                                  timeout=timeout)
+                r.raise_for_status()
+                result = r.json()
+            except (requests.RequestException, ValueError) as err:
+                warnings.warn("Piratical: MAST query for slitlet outlines "
+                              f"failed: {err}")
+                return None
+
+            data = result.get("data", [])
+            rows += data
+            total = result.get("paging", {}).get("rowsTotal", len(data))
+            if len(data) < page_size or page*page_size >= total:
+                break
+            page += 1
+
+    columns = ["fileSetName", "msametfl", "msametid", "patt_num", "s_region"]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def get_nirspec_msa_transforms(all_exp, force_update=False,
+                               header_pointing=True,
+                               out_name="NIRSpec_all_msa_transforms.fits"):
+    """ Fit the sky transform of every exposure in the MSA files listed in
+    the exposure table (see msa_geometry.fit_exposure_transforms), caching
+    the result. MSA files are read from the msa_files directory, which
+    get_nirspec_archival_objects populates. Only MSA files which are not
+    already in the cached table are processed.
+
+    If header_pointing is True, exposures with too few listed sources for
+    astrometry get transforms from their header pointing instead (see
+    msa_geometry.pointing_transforms). This needs a small MAST query for
+    the slitlet outlines of those exposures, made once per MSA file. """
+
+    from .msa_geometry import fit_exposure_transforms
+
+    msa_files = [f for f in all_exp["msametfl"].astype(str).str.strip()
+                 .drop_duplicates()
+                 if os.path.exists(os.path.join("msa_files", f))]
+
+    if os.path.exists(out_name) and not force_update:
+        transforms = decode_bytes(Table.read(out_name).to_pandas())
+        todo = sorted(set(msa_files) - set(transforms["msa_file"]))
+    else:
+        transforms = None
+        todo = msa_files
+
+    changed = False
+    if todo:
+        print(f"\nPiratical: fitting MSA astrometry for {len(todo)} MSA "
+              "files...")
+        new = fit_exposure_transforms([os.path.join("msa_files", f)
+                                       for f in todo])
+        new["msa_file"] = new["msa_file"].map(os.path.basename)
+        new["pointing_checked"] = False
+        transforms = pd.concat([transforms, new], ignore_index=True)
+        changed = True
+
+    if transforms is None or len(transforms) == 0:
+        return pd.DataFrame(columns=["msa_file", "msa_metadata_id",
+                                     "dither_point_index", "fit_ok"])
+
+    if header_pointing:
+        transforms, added = add_header_pointing_transforms(transforms,
+                                                           all_exp)
+        changed |= added
+
+    if changed:
+        for col in ["msa_file", "astrometry", "fileSetName"]:
+            transforms[col] = transforms[col].fillna("").astype(str)
+        if "pointing_checked" in transforms.columns:
+            transforms["pointing_checked"] = (
+                transforms["pointing_checked"].fillna(True).astype(bool))
+        Table.from_pandas(transforms).write(out_name, overwrite=True)
+        transforms = decode_bytes(Table.read(out_name).to_pandas())
+
+    return transforms
+
+
+def add_header_pointing_transforms(transforms, all_exp):
+    """ Add header pointing transforms for MSA configurations without
+    enough calibrators, which haven't been tried before. Returns the
+    updated table and whether anything changed. """
+
+    from .msa_geometry import pointing_transforms
+
+    if "pointing_checked" not in transforms.columns:
+        transforms = transforms.copy()
+        transforms["pointing_checked"] = False
+
+    failed = (~transforms["fit_ok"].astype(bool)
+              & ~transforms["pointing_checked"].astype(bool))
+    if not failed.any():
+        return transforms, False
+
+    need = sorted(set(transforms.loc[failed, "msa_file"]))
+
+    # Other MSA files from the same visits, for visit-relative pointing
+    visits = {f[:13] for f in need}
+    exp_files = all_exp["msametfl"].astype(str).str.strip().unique()
+    query_files = sorted({f for f in exp_files if f[:13] in visits}
+                         | set(need))
+    query_files = [f for f in query_files
+                   if os.path.exists(os.path.join("msa_files", f))]
+
+    print(f"\nPiratical: {failed.sum()} exposures in {len(need)} MSA files "
+          "have too few listed sources for astrometry, querying MAST for "
+          "their header pointing...")
+
+    s_regions = get_mast_s_regions(query_files)
+    if s_regions is None:
+        return transforms, False
+
+    new = pointing_transforms(transforms, s_regions)
+
+    # Only add rows for configurations not tried before
+    todo_configs = set(zip(transforms.loc[failed, "msa_file"],
+                           transforms.loc[failed, "msa_metadata_id"]))
+    if len(new):
+        keep = [c in todo_configs for c in zip(new["msa_file"],
+                                               new["msa_metadata_id"])]
+        new = new[keep].copy()
+
+    transforms = transforms.copy()
+    transforms.loc[failed, "pointing_checked"] = True
+
+    if len(new):
+        new["pointing_checked"] = True
+        transforms = pd.concat([transforms, new], ignore_index=True)
+        counts = new["astrometry"].value_counts().to_dict()
+        print(f"Piratical: header pointing found for {len(new)} exposures "
+              f"({counts.get('visit', 0)} corrected using calibrated "
+              f"exposures in the same visit, {counts.get('header', 0)} "
+              "header pointing only).")
+
+    return transforms, True

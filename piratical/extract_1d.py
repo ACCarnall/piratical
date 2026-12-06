@@ -1,4 +1,5 @@
 import os
+import json
 import numpy as np
 import warnings
 
@@ -13,6 +14,196 @@ def get_wavs(reduced):
     det2sky = wcsobj.get_transform('detector', 'world')
     reducedra, reduceddec, reducedwave = det2sky(x, y)
     return reducedwave[0, :]
+
+
+def _s2d_middle_wavelength(wcsobj, shape):
+    ny, nx = shape
+    _, _, wavs = wcsobj(np.arange(nx), np.full(nx, (ny - 1)/2.))
+    return np.nanmedian(wavs)
+
+
+def _s2d_input_cal_files(s2d, cal_dir):
+    """ Cal files that went into an s2d file, from its level 3 association
+    file. """
+    asn_name = s2d.meta.asn.table_name
+    if not asn_name:
+        return []
+    asn_path = os.path.join(cal_dir, os.path.basename(asn_name))
+    if not os.path.exists(asn_path):
+        return []
+    with open(asn_path) as f:
+        asn = json.load(f)
+    members = [m["expname"] for p in asn["products"] for m in p["members"]]
+    return [os.path.join(cal_dir, os.path.basename(m)) for m in members
+            if os.path.exists(os.path.join(cal_dir, os.path.basename(m)))]
+
+
+def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir="msa_files",
+                            transforms=None, max_offset_arcsec=1.,
+                            return_dither_mismatch=False):
+    """ Header pointing errors (dra*cos(dec), ddec in degrees) of the
+    exposures that went into an s2d file, measured by comparing where each
+    exposure's WCS puts the slitlet with where the MSA astrometry (see
+    msa_geometry.fit_exposure_transforms) says it was. The dither position
+    is identified from the pointing rather than the header, as the two
+    don't always agree.
+
+    transforms : optional cache dict from MSA file name to the output of
+    fit_exposure_transforms, filled in as needed.
+
+    If return_dither_mismatch is True, also returns whether any exposure's
+    pointing matches a different dither position from the one in its
+    header, in which case the pipeline's planned source positions for it
+    (source_xpos/ypos) come from the wrong dither. """
+
+    from .msa_geometry import (fit_exposure_transforms, shutter_to_sky,
+                               load_default_shape_model)
+
+    if transforms is None:
+        transforms = {}
+    model = load_default_shape_model()
+
+    offsets, mismatch = [], False
+    for cal_file in _s2d_input_cal_files(s2d, cal_dir):
+        with datamodels.open(cal_file) as cal:
+            msa_file = os.path.basename(
+                str(cal.meta.instrument.msa_metadata_file))
+            metid = cal.meta.instrument.msa_metadata_id
+            dither = cal.meta.dither.position_number
+            slits = [sl for sl in cal.slits if sl.source_id == s2d.source_id]
+            if not slits or metid is None:
+                continue
+
+            if msa_file not in transforms:
+                path = os.path.join(msa_dir, msa_file)
+                transforms[msa_file] = (fit_exposure_transforms([path])
+                                        if os.path.exists(path) else None)
+            tr = transforms[msa_file]
+            if tr is None or len(tr) == 0:
+                continue
+            tr = tr[(tr["msa_metadata_id"] == metid)
+                    & tr["fit_ok"].astype(bool)]
+            if len(tr) == 0:
+                continue
+
+            for sl in slits:
+                # Header WCS sky position of the reference shutter centre
+                ra_h, dec_h, _ = sl.meta.wcs.get_transform(
+                    "slit_frame", "world")(0., 0., 2e-6)
+
+                # MSA astrometry for the same shutter, in each dither
+                best = None
+                for _, t in tr.iterrows():
+                    ra_t, dec_t = shutter_to_sky(
+                        np.array([sl.quadrant]), np.array([float(sl.xcen)]),
+                        np.array([float(sl.ycen)]), t, model)
+                    dra = (ra_h - ra_t[0])*np.cos(np.radians(dec_h))
+                    ddec = dec_h - dec_t[0]
+                    sep = np.hypot(dra, ddec)*3600.
+                    if best is None or sep < best[0]:
+                        best = (sep, dra, ddec, t["dither_point_index"])
+
+                if best is not None and best[0] < max_offset_arcsec:
+                    offsets.append(best[1:3])
+                    if dither is not None and best[3] != dither:
+                        mismatch = True
+
+    if return_dither_mismatch:
+        return offsets, mismatch
+    return offsets
+
+
+def _slit_frame_y(s2d, wav):
+    """ Spatial pixel of the slit's planned source position (from the MSA
+    file) in an s2d file, as the jwst pipeline computes it. """
+    slit2det = s2d.meta.wcs.get_transform("slit_frame", "detector")
+    _, y = slit2det(s2d.source_xpos, s2d.source_ypos, wav)
+    return float(y)
+
+
+def _sky_y(s2d, ra, dec, wav):
+    _, y = s2d.meta.wcs.backward_transform(ra, dec, wav)
+    return float(y)
+
+
+def predict_y_centroid(s2d_file, ra=None, dec=None, cal_dir="cal_files",
+                       msa_dir="msa_files", transforms=None):
+    """ Predicted spatial pixel position of a source in an s2d file, at the
+    median wavelength, from the MSA files rather than the data, so it
+    works for sources too faint to see.
+
+    With no ra/dec, predicts the position of the slit's own source from
+    its planned position in the shutter (as given in the MSA file),
+    mapped through the slit frame of the s2d WCS. This is good to ~0.2
+    pixels where the source is where the MSA file says.
+
+    With ra/dec (e.g. a source found on the slit by matching to open
+    shutters), predicts the position of that sky position: the slit's
+    planned source position, plus the offset between the two sky
+    positions in the s2d WCS, in which header pointing errors cancel. For
+    background-only slitlets there's no planned source, so the sky
+    position is mapped directly, after correcting for the header pointing
+    error measured from the MSA astrometry (see header_pointing_offsets).
+
+    The pointing route is also used if the input exposures' pointing
+    shows the pipeline used the wrong dither position for the planned
+    source positions (header dither numbers don't always match the MSA
+    file). That check, and the pointing correction, need the input cal
+    files (from the level 3 association in cal_dir) and MSA files.
+
+    Returns NaN if the position can't be computed or falls outside the 2D
+    spectrum. """
+
+    with datamodels.open(s2d_file) as s2d:
+        ny, nx = s2d.data.shape
+        try:
+            wav = _s2d_middle_wavelength(s2d.meta.wcs, (ny, nx))
+        except Exception:
+            return np.nan
+
+        try:
+            offsets, mismatch = header_pointing_offsets(
+                s2d, cal_dir=cal_dir, msa_dir=msa_dir, transforms=transforms,
+                return_dither_mismatch=True)
+        except Exception:
+            offsets, mismatch = [], False
+
+        src_ra, src_dec = s2d.source_ra, s2d.source_dec
+        has_target = (s2d.source_id is not None and s2d.source_id > 0
+                      and bool(src_ra or src_dec)
+                      and "BKG" not in str(s2d.source_name))
+
+        y_slit = np.nan
+        if has_target and not mismatch:
+            try:
+                y_slit = _slit_frame_y(s2d, wav)
+            except Exception:
+                pass
+
+        if ra is None or dec is None:
+            ra, dec = src_ra, src_dec
+            if not has_target:
+                return np.nan
+
+        y = np.nan
+        try:
+            if np.isfinite(y_slit):
+                y = y_slit + (_sky_y(s2d, ra, dec, wav)
+                              - _sky_y(s2d, src_ra, src_dec, wav))
+            else:
+                ra_h, dec_h = float(ra), float(dec)
+                if offsets:
+                    dra, ddec = np.median(np.array(offsets), axis=0)
+                    ra_h += dra/np.cos(np.radians(dec_h))
+                    dec_h += ddec
+                y = _sky_y(s2d, ra_h, dec_h, wav)
+        except Exception:
+            return np.nan
+
+    if not np.isfinite(y) or y < 0 or y > ny - 1:
+        return np.nan
+
+    return y
 
 
 def model(param, x_vals):
@@ -78,7 +269,7 @@ def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
     return spec1d
 
 
-def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
+def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
                rolling_width_pix=51, out_dir="x1d_files"):
     """ Optimal extraction of a 1D spectrum from an s2d file.
 
@@ -93,7 +284,7 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=2, y_max_width=2,
 
     y_tolerance : float, optional
         Maximum distance in pixels the fitted centroid can move from the
-        initial guess.
+        initial guess. Defaults to 1 pixel.
 
     y_max_width : float, optional
         Maximum Gaussian sigma of the extraction profile in pixels.

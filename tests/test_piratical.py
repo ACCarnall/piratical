@@ -22,6 +22,7 @@ import piratical
 from piratical import piratical as pp
 from piratical import query_nirspec_archive as qna
 from piratical.extract_1d import extract_1d, rolling_extraction
+from piratical import msa_geometry as mg
 
 DATA_DIR = os.environ.get("PIRATICAL_TEST_DATA",
                           os.path.expanduser("~/Documents/work/"
@@ -42,6 +43,7 @@ def no_network(monkeypatch):
     def blocked(*args, **kwargs):
         raise AssertionError("test attempted a network request")
     monkeypatch.setattr(requests, "get", blocked)
+    monkeypatch.setattr(requests, "post", blocked)
 
 
 # ---------------------------------------------------------------- helpers
@@ -89,6 +91,7 @@ class FakeResponse:
         self.chunks = chunks
         self.fail_after = fail_after
         self.status_error = status_error
+        self.headers = {"Content-Length": str(sum(len(c) for c in chunks))}
 
     def __enter__(self):
         return self
@@ -264,7 +267,9 @@ def make_fake_l3_pipeline(tmp_path, monkeypatch):
         open("cal_files/" + f[:-10] + "cal.fits", "w").close()
 
     pipe.slit_cat = pd.DataFrame(
-        {"id": ["gal1"]}, index=["7_1_jw01234001001_01_msa.fits"])
+        {"id": ["gal1"], "ra": [150.], "dec": [2.],
+         "match_method": ["catalogue"]},
+        index=["7_1_jw01234001001_01_msa.fits"])
 
     def fake_spec3(asn_file, input_dir, output_dir, save_results):
         with open(asn_file) as f:
@@ -295,6 +300,462 @@ def test_l3_groups_by_filter_and_reruns_overwrite(tmp_path, monkeypatch):
             members = json.load(f)["products"][0]["members"]
         assert len(members) == 2
 
-        assert sorted(os.listdir("s2d_files")) == [
-            "gal1_G140M-F070LP_jw01234001001_s2d.fits",
-            "gal1_G140M_jw01234001001_s2d.fits"]
+        s2d = sorted(f for f in os.listdir("s2d_files") if f.endswith(".fits"))
+        assert s2d == ["gal1_G140M-F070LP_jw01234001001_s2d.fits",
+                       "gal1_G140M_jw01234001001_s2d.fits"]
+
+        sources = pd.read_csv(pp.S2D_SOURCES_FILE)
+        assert sorted(sources["s2d_file"]) == s2d
+        assert (sources["id"] == "gal1").all()
+
+
+
+def test_l3_combines_compatible_observations(tmp_path, monkeypatch):
+    pipe = make_fake_l3_pipeline(tmp_path, monkeypatch)
+
+    # A second observation of the same program in the same grating/filter
+    pipe.all_exp = pd.concat([pipe.all_exp, pd.DataFrame({
+        "fileSetName": ["jw01234002001_03101_00001"],
+        "grating": ["G140M"], "filter-pupil": ["F100LP"]})],
+        ignore_index=True)
+    pipe.all_exp["msametfl"] = (pipe.all_exp["fileSetName"].str[:13]
+                                + "_01_msa.fits")
+    pipe.uncal_files.append("jw01234002001_03101_00001_nrs1_uncal.fits")
+    open("cal_files/jw01234002001_03101_00001_nrs1_cal.fits", "w").close()
+
+    seen = {}
+
+    def fake_groups(observations, **kwargs):
+        seen.update(observations)
+        return [sorted(observations)]
+
+    monkeypatch.setattr(pp, "combinable_observation_groups", fake_groups)
+
+    pipe.run_l3_pipeline()
+    asn_files = sorted(f for f in os.listdir("cal_files")
+                       if f.endswith("_spec3_asn.json"))
+    assert asn_files == ["jw01234001001+jw01234002001_G140M_spec3_asn.json",
+                         "jw01234001001_G140M-F070LP_spec3_asn.json"]
+    assert seen == {"jw01234001001_G140M": ["jw01234001001_01_msa.fits"],
+                    "jw01234002001_G140M": ["jw01234002001_01_msa.fits"]}
+
+    with open("cal_files/" + asn_files[0]) as f:
+        members = json.load(f)["products"][0]["members"]
+    assert len(members) == 3
+
+    s2d = sorted(f for f in os.listdir("s2d_files") if f.endswith(".fits"))
+    assert "gal1_G140M_jw01234001001+jw01234002001_s2d.fits" in s2d
+
+    # Switched off, observations are processed separately
+    pipe.combine_observations = False
+    pipe.run_l3_pipeline()
+    asn_files = sorted(f for f in os.listdir("cal_files")
+                       if f.endswith("_spec3_asn.json"))
+    assert len(asn_files) == 3
+
+
+CAPERS_MSA = {o: sorted(glob.glob(os.path.join(
+    CARNALL_DIR, "msa_files", f"jw06368{o}001_*_msa.fits")))
+    for o in ["013", "068", "044", "047"]}
+needs_capers = pytest.mark.skipif(
+    not all(CAPERS_MSA.values()), reason="CAPERS MSA files not available")
+
+
+def _cut_down_to_targets(msa_path, out_dir):
+    """ Copy of an MSA file keeping only slitlets with a real target, as
+    when only catalogue matches are kept. """
+    with fits.open(msa_path) as hdul:
+        shut = hdul[2].data
+        prim = shut[(shut["primary_source"] == "Y")
+                    & (shut["source_id"] > 0)]
+        keep = np.isin(shut["slitlet_id"], prim["slitlet_id"])
+        hdul[2].data = shut[keep]
+        hdul.writeto(os.path.join(out_dir, os.path.basename(msa_path)))
+
+
+@needs_capers
+def test_combinable_observation_groups_capers(tmp_path):
+    obs = {o: [os.path.basename(f) for f in files]
+           for o, files in CAPERS_MSA.items()}
+    msa_dir = os.path.join(CARNALL_DIR, "msa_files")
+
+    # 013 and 068 are one CAPERS pointing split across two observations,
+    # 044 and 047 are at roll angles 4 degrees apart
+    for files in CAPERS_MSA.values():
+        for f in files:
+            _cut_down_to_targets(f, tmp_path)
+    groups = mg.combinable_observation_groups(obs, msa_dir=msa_dir,
+                                              kept_dir=str(tmp_path))
+    assert sorted(map(sorted, groups)) == [["013", "068"], ["044"], ["047"]]
+
+    # Background slitlets numbered the same in both would be combined by
+    # the level 3 pipeline, so the full configurations can't be
+    groups = mg.combinable_observation_groups(obs, msa_dir=msa_dir)
+    assert all(len(g) == 1 for g in groups)
+
+# ---------------------------------------------------------------- shutters
+
+from piratical import msa_geometry as mg
+
+
+def test_shape_model_round_trip():
+    model = mg.load_default_shape_model()
+    rng = np.random.default_rng(1)
+    for q in range(1, 5):
+        r = rng.uniform(1, mg.N_ROWS, 1000)
+        c = rng.uniform(1, mg.N_COLS, 1000)
+        u, v = model.focal_plane(np.full(1000, q), r, c)
+        quad, rr, cc = model.shutter_coords(u, v)
+        assert np.all(quad == q)
+        np.testing.assert_allclose(rr, r, atol=1e-4)
+        np.testing.assert_allclose(cc, c, atol=1e-4)
+
+    # Far outside the MSA
+    quad, rr, cc = model.shutter_coords(np.array([1e3]), np.array([1e3]))
+    assert quad[0] == 0 and np.isnan(rr[0])
+
+
+def test_open_area_distance():
+    half_row = mg.OPEN_FRACTION_ROW/2*mg.PITCH_ROW_MAS
+    row, col, x, y, d = mg.open_area_distance(np.array([10., 10.5, 10.]),
+                                              np.array([20., 20., 20.5]))
+    assert row.tolist() == [10, 11, 10] and col.tolist() == [20, 20, 21]
+    np.testing.assert_allclose(x, [0.5, 0., 0.5])
+    np.testing.assert_allclose(d[0], half_row)   # centre: narrow axis
+    assert d[1] < 0 and d[2] < 0                   # on the bars
+
+
+@pytest.fixture(scope="module")
+def msa_transforms():
+    if not os.path.exists(MSA_FILE):
+        pytest.skip("test MSA file not available")
+    return mg.fit_exposure_transforms([MSA_FILE])
+
+
+@needs_msa
+def test_listed_sources_land_in_their_slitlets(msa_transforms):
+    tr = msa_transforms
+    assert tr["fit_ok"].all()
+    assert (tr["rms_mas"] < 5).all()
+
+    shut, src = mg.read_msa_tables(MSA_FILE)
+    hits = mg.match_to_open_shutters(src["ra"], src["dec"], tr,
+                                     msa_dir=DATA_DIR,
+                                     ids=src["source_id"].values)
+
+    # Planned positions well inside the open area of their shutters
+    cal = mg.get_calibrators(shut, src)
+    _, _, _, _, d = mg.open_area_distance(cal["rowf"].values,
+                                          cal["colf"].values)
+    cal = cal[d > 5.]
+    assert len(cal) > 20
+
+    out = cal.merge(hits, how="left",
+                    left_on=["msa_metadata_id", "dither_point_index",
+                             "source_id"],
+                    right_on=["msa_metadata_id", "dither_point_index",
+                              "input_index"], suffixes=("", "_match"))
+    same = out["slitlet_id_match"] == out["slitlet_id"]
+    assert same.mean() > 0.99
+
+
+@needs_msa
+def test_background_shutters_and_bars(msa_transforms):
+    tr = msa_transforms
+    t = tr.iloc[0]
+    model = mg.load_default_shape_model()
+    shut, _ = mg.read_msa_tables(MSA_FILE)
+    shut = shut[(shut["msa_metadata_id"] == t["msa_metadata_id"])
+                & (shut["dither_point_index"] == t["dither_point_index"])]
+    bkg = shut[shut["source_id"] == 0].head(20)
+    assert len(bkg) > 0
+
+    q = bkg["shutter_quadrant"].values
+    r = bkg["shutter_row"].values.astype(float)
+    c = bkg["shutter_column"].values.astype(float)
+
+    # Shutter centres are found, in background shutters
+    ra, dec = mg.shutter_to_sky(q, r, c, t, model)
+    hits = mg.match_to_open_shutters(ra, dec, tr.iloc[[0]], msa_dir=DATA_DIR)
+    assert len(hits) == len(bkg)
+    assert (hits["shutter_source_id"] == 0).all()
+    np.testing.assert_array_equal(hits["slitlet_id"].values,
+                                  bkg["slitlet_id"].values)
+
+    # Positions on the bars between shutter rows are not
+    ra, dec = mg.shutter_to_sky(q, r + 0.5, c, t, model)
+    hits = mg.match_to_open_shutters(ra, dec, tr.iloc[[0]], msa_dir=DATA_DIR)
+    assert len(hits) == 0
+
+
+@needs_msa
+def test_shutter_margins(msa_transforms):
+    tr = msa_transforms.iloc[[0]]
+    t = tr.iloc[0]
+    model = mg.load_default_shape_model()
+    shut, _ = mg.read_msa_tables(MSA_FILE)
+    shut = shut[(shut["msa_metadata_id"] == t["msa_metadata_id"])
+                & (shut["dither_point_index"] == t["dither_point_index"])]
+    s = shut.iloc[0]
+
+    # Positions 20 mas inside and 20 mas outside the open area, along
+    # the short axis of the shutter
+    half_open = mg.OPEN_FRACTION_ROW/2
+    dr = np.array([half_open - 20/mg.PITCH_ROW_MAS,
+                   half_open + 20/mg.PITCH_ROW_MAS])
+    ra, dec = mg.shutter_to_sky(np.full(2, s["shutter_quadrant"]),
+                                s["shutter_row"] + dr,
+                                np.full(2, float(s["shutter_column"])),
+                                t, model)
+
+    def matched(**kwargs):
+        hits = mg.match_to_open_shutters(ra, dec, tr, msa_dir=DATA_DIR,
+                                         **kwargs)
+        return sorted(hits["input_index"])
+
+    assert matched() == [0]
+    np.testing.assert_allclose(mg.match_to_open_shutters(
+        ra, dec, tr, msa_dir=DATA_DIR)["edge_distance_mas"], 20, atol=1)
+    assert matched(margin_mas=-25) == [0, 1]
+    assert matched(margin_mas=25) == []
+
+    # error_margin scales with the exposure's position error (3 mas here)
+    assert t["position_error_mas"] == mg.POSITION_ERROR_MAS["calibrators"]
+    assert matched(error_margin=5) == [0]
+    assert matched(error_margin=8) == []
+    assert matched(error_margin=-8) == [0, 1]
+
+
+def test_predict_y_centroid_follows_position():
+    from jwst import datamodels
+    from piratical.extract_1d import (predict_y_centroid, _slit_frame_y,
+                                      _s2d_middle_wavelength)
+
+    s2d = get_test_s2d()
+    with datamodels.open(s2d) as m:
+        ra, dec = m.source_ra, m.source_dec
+        ny = m.data.shape[0]
+        wav = _s2d_middle_wavelength(m.meta.wcs, m.data.shape)
+        y_jwst = _slit_frame_y(m, wav)
+
+    # The slit's own source is at its planned position in the shutter
+    y = predict_y_centroid(s2d)
+    assert abs(y - y_jwst) < 1e-6
+    assert abs(predict_y_centroid(s2d, ra, dec) - y) < 1e-6
+
+    # Another position 0.3 arcsec away along the slit moves ~3 pixels (or
+    # off the end of the slit, which gives NaN)
+    shifts = []
+    for ddec in [-0.3, 0.3]:
+        y2 = predict_y_centroid(s2d, ra, dec + ddec/3600.)
+        assert np.isnan(y2) or 0 <= y2 <= ny - 1
+        shifts.append(y2 - y)
+    assert np.nanmax(np.abs(shifts)) > 2
+
+    assert np.isnan(predict_y_centroid(s2d, ra + 1., dec))
+
+
+@needs_carnall
+def test_header_pointing_offsets(monkeypatch):
+    """ With the input cal and MSA files available, the header pointing
+    error of each exposure is measured from the MSA astrometry. """
+    from jwst import datamodels
+    from piratical.extract_1d import header_pointing_offsets
+
+    s2d = get_test_s2d()
+    monkeypatch.chdir(CARNALL_DIR)
+    if not os.path.exists("cal_files"):
+        pytest.skip("cal files not available")
+
+    with datamodels.open(s2d) as m:
+        offsets, mismatch = header_pointing_offsets(
+            m, return_dither_mismatch=True)
+
+    # One offset per input exposure (and detector), small and consistent
+    assert len(offsets) > 0
+    assert not mismatch
+    offsets = np.array(offsets)*3.6e6
+    assert np.all(np.hypot(*offsets.T) < 300)
+    assert np.ptp(offsets, axis=0).max() < 20
+
+
+@needs_carnall
+def test_pipeline_init_offline_shutter_matching(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for f in ["NIRSpec_all_exposures.fits", "NIRSpec_all_objects.fits"]:
+        os.symlink(os.path.join(CARNALL_DIR, f), f)
+    os.symlink(os.path.join(CARNALL_DIR, "msa_files"), "msa_files")
+
+    # Header pointing needs MAST: check failure leaves the rows to retry
+    monkeypatch.setattr(qna, "get_mast_s_regions", lambda *a, **k: None)
+
+    cat = Table.read(os.path.join(CARNALL_DIR, "table2.fits"))
+
+    cat_pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"])
+    pipe = piratical.piratical_pipeline(cat, gratings=["PRISM"],
+                                        match_method="both")
+
+    assert os.path.exists("NIRSpec_all_msa_transforms.fits")
+    assert os.path.exists("input_catalogue_shutter_matches.fits")
+
+    # Every catalogue match is kept, shutter matches only add to them
+    key = ["ID_1", "msa_file_met_id"]
+    cat_keys = set(map(tuple, cat_pipe.matched[key].values))
+    both_keys = set(map(tuple, pipe.matched[key].values))
+    assert cat_keys <= both_keys
+
+    is_cat = pipe.matched["match_method"] == "catalogue"
+    sh = pipe.matched[~is_cat]
+    assert not set(map(tuple, sh[key].values)) & cat_keys
+
+    # Shutter matched slitlets are kept in the cut down MSA files
+    for row in sh.itertuples():
+        shut = fits.getdata("rate_files/" + row.msametfl.strip(), 2)
+        keep = ((shut["msa_metadata_id"] == row.msa_metadata_id)
+                & (shut["slitlet_id"] == row.slitlet_id))
+        assert keep.any()
+
+    assert set(pipe.slit_cat["match_method"]) <= {"catalogue", "shutters"}
+    assert len(pipe.slit_cat) >= len(cat_pipe.slit_cat)
+
+
+# ---------------------------------------------------- header pointing (tier 3)
+
+def _synthetic_s_regions(tr, shift_arcsec=(0., 0.)):
+    """ MAST-like slitlet outlines for each exposure in a transform table,
+    computed from the transforms themselves, optionally offset. """
+    shut, _ = mg.read_msa_tables(MSA_FILE)
+    model = mg.load_default_shape_model()
+    rows = []
+    for t in tr.itertuples():
+        sh = shut[(shut["msa_metadata_id"] == t.msa_metadata_id)
+                  & (shut["dither_point_index"] == t.dither_point_index)]
+        polys = []
+        for _, g in sh.groupby("slitlet_id"):
+            q = g["shutter_quadrant"].iloc[0]
+            r = g["shutter_row"].mean()
+            c0, c1 = g["shutter_column"].min(), g["shutter_column"].max()
+            rr = np.array([r-0.5, r+0.5, r+0.5, r-0.5])
+            cc = np.array([c0-0.5, c0-0.5, c1+0.5, c1+0.5])
+            ra, dec = mg.shutter_to_sky(np.full(4, q), rr, cc,
+                                        t._asdict(), model)
+            ra = ra + shift_arcsec[0]/3600./np.cos(np.radians(dec))
+            dec = dec + shift_arcsec[1]/3600.
+            polys.append("POLYGON ICRS " + " ".join(
+                f"{a:.9f} {d:.9f}" for a, d in zip(ra, dec)))
+        rows.append(dict(
+            fileSetName=f"jw01212005001_031{t.msa_metadata_id % 100:02d}"
+                        f"_{t.dither_point_index:05d}",
+            msametfl=t.msa_file, msametid=t.msa_metadata_id,
+            patt_num=t.dither_point_index, s_region=" ".join(polys)))
+    return pd.DataFrame(rows)
+
+
+def _offsets_mas(t1, t2):
+    model = mg.load_default_shape_model()
+    q = np.repeat([1, 2, 3, 4], 20)
+    r = np.tile(np.linspace(20, 340, 20), 4)
+    c = np.tile(np.linspace(10, 160, 20), 4)
+    ra1, dec1 = mg.shutter_to_sky(q, r, c, t1, model)
+    ra2, dec2 = mg.shutter_to_sky(q, r, c, t2, model)
+    return np.hypot((ra1 - ra2)*np.cos(np.radians(dec2)), dec1 - dec2)*3.6e6
+
+
+def test_parse_s_region():
+    s = ("POLYGON ICRS  1.0 2.0 1.1 2.0 1.1 2.1 "
+         "POLYGON ICRS 3.0 4.0 3.1 4.0 3.1 4.1 3.0 4.1")
+    polys = mg.parse_s_region(s)
+    assert [p.shape for p in polys] == [(3, 2), (4, 2)]
+    assert mg.parse_s_region(None) == []
+
+
+@needs_msa
+def test_fit_transform_to_polygons(msa_transforms):
+    tr = msa_transforms
+    sreg = _synthetic_s_regions(tr.iloc[[3]])
+    shut, _ = mg.read_msa_tables(MSA_FILE)
+    polys = mg.parse_s_region(sreg["s_region"].iloc[0])
+    fit = mg.fit_transform_to_polygons(polys, shut, 195,
+                                       mg.load_default_shape_model())
+    assert fit is not None
+    p, ra0, dec0, n, rms = fit
+    assert n == len(polys)
+    t = dict(a=p[0], b=p[1], tx=p[2], ty=p[3], ra0=ra0, dec0=dec0)
+    assert np.max(_offsets_mas(t, tr.iloc[3])) < 2
+
+
+@needs_msa
+def test_pointing_transforms_visit_and_header(msa_transforms):
+    tr = msa_transforms.copy()
+    # Header pointing 0.3 arcsec off for every exposure in the visit
+    sreg = _synthetic_s_regions(tr, shift_arcsec=(0.2, -0.22))
+
+    # Config 196 has no calibrators, others in the visit are calibrated:
+    # the visit correction should remove the header pointing error
+    bad = tr["msa_metadata_id"] == 196
+    fake = tr.copy()
+    fake.loc[bad, "fit_ok"] = False
+    fake.loc[bad, "astrometry"] = "none"
+    new = mg.pointing_transforms(fake, sreg, msa_dir=DATA_DIR)
+    assert len(new) == 1
+    row = new.iloc[0]
+    assert row["astrometry"] == "visit"
+    assert row["fit_ok"] and row["msa_metadata_id"] == 196
+    assert row["position_error_mas"] == mg.POSITION_ERROR_MAS["visit"]
+    assert np.max(_offsets_mas(row, tr[bad].iloc[0])) < 10
+
+    # No calibrated exposure in the visit: header pointing only
+    fake = tr.copy()
+    fake["fit_ok"] = False
+    fake["astrometry"] = "none"
+    new = mg.pointing_transforms(fake, sreg, msa_dir=DATA_DIR)
+    assert len(new) == len(tr)
+    assert (new["astrometry"] == "header").all()
+    row = new[new["msa_metadata_id"] == 196].iloc[0]
+    off = _offsets_mas(row, tr[bad].iloc[0])
+    assert np.all(np.abs(off - 1000*np.hypot(0.2, 0.22)) < 10)
+
+
+@needs_msa
+def test_header_pointing_cache(tmp_path, monkeypatch, msa_transforms):
+    monkeypatch.chdir(tmp_path)
+    os.mkdir("msa_files")
+    os.symlink(MSA_FILE, "msa_files/" + os.path.basename(MSA_FILE))
+    exp = pd.DataFrame({"msametfl": [os.path.basename(MSA_FILE)]})
+
+    # Pretend config 196 had no calibrators
+    real_fit = mg.fit_exposure_transforms
+
+    def fit(files, **kwargs):
+        t = real_fit(files, **kwargs)
+        bad = t["msa_metadata_id"] == 196
+        t.loc[bad, "fit_ok"] = False
+        t.loc[bad, "astrometry"] = "none"
+        return t
+
+    monkeypatch.setattr(mg, "fit_exposure_transforms", fit)
+
+    # MAST unavailable: rows are left to retry next time
+    monkeypatch.setattr(qna, "get_mast_s_regions", lambda *a, **k: None)
+    tr = qna.get_nirspec_msa_transforms(exp)
+    assert not tr["pointing_checked"].any()
+    assert (tr["astrometry"] != "header").all()
+
+    sreg = _synthetic_s_regions(msa_transforms)
+    calls = []
+
+    def s_regions(files, **kwargs):
+        calls.append(files)
+        return sreg
+
+    monkeypatch.setattr(qna, "get_mast_s_regions", s_regions)
+    tr = qna.get_nirspec_msa_transforms(exp)
+    assert len(calls) == 1
+    assert (tr.loc[tr["astrometry"] == "visit", "msa_metadata_id"]
+            == 196).all()
+    assert (tr["astrometry"] == "visit").sum() == 1
+
+    # Cached: no further queries
+    tr2 = qna.get_nirspec_msa_transforms(exp)
+    assert len(calls) == 1
+    assert len(tr2) == len(tr)
