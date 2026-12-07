@@ -621,6 +621,18 @@ class piratical_pipeline:
         last = [c for c in OBSERVATION_COLUMNS if c in matched]
         middle = [c for c in matched if c not in first + last]
         matched = matched[first + middle + last]
+
+        # Sort by input ID (numerically where the IDs are numbers), then
+        # program, visits and grating
+        def sort_key(col):
+            num = pd.to_numeric(matched[col], errors="coerce")
+            return (num if num.notna().all()
+                    else matched[col].astype(str)).values
+
+        cols = ["ID_1", "program", "filebase", "grating"]
+        order = pd.DataFrame({c: sort_key(c) for c in cols})
+        order = order.sort_values(cols, kind="stable").index
+        matched = matched.iloc[order].reset_index(drop=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
         # Code to make cutouts showing slit locations
