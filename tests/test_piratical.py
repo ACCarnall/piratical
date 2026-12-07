@@ -188,13 +188,31 @@ def test_extract_1d_respects_y_tolerance(tmp_path):
     y_start = n_rows // 2 + 3
     for tol in [0.25, 1.]:
         spec1d, result, profile = extract_1d(s2d, y_centroid=y_start,
-                                             y_tolerance=tol,
+                                             y_tolerance=tol, y_search=0,
                                              out_dir=str(tmp_path))
         assert abs(result["x"][1] - y_start) <= tol + 1e-9
 
     out = tmp_path / os.path.basename(s2d).replace("s2d.fits", "x1d.txt")
     assert out.exists()
     assert np.all(np.isfinite(spec1d[:, 1]))
+
+
+def test_find_trace_recentres_on_nearby_bright_trace():
+    from piratical.extract_1d import find_trace
+    rng = np.random.default_rng(1)
+    y = np.arange(40)[:, None]
+    err = np.ones((40, 500))
+    trace = 2.*np.exp(-0.5*((y - 17.)/1.)**2)*np.ones((1, 500))
+    data = trace + rng.normal(0, 1, err.shape)
+
+    # Bright trace 2.6 pixels from the guess: recentred onto it
+    assert abs(find_trace(data, err, 19.6) - 17.) < 0.3
+    # Out of reach of the search: guess kept
+    assert find_trace(data, err, 24.) == 24.
+    assert find_trace(data, err, 19.6, y_search=0) == 19.6
+    # Too faint to trust: guess kept
+    faint = 0.01*trace + rng.normal(0, 1, err.shape)
+    assert find_trace(faint, err, 19.6) == 19.6
 
 
 # ---------------------------------------------------------------- msa files
@@ -612,7 +630,7 @@ def test_pipeline_init_offline_shutter_matching(tmp_path, monkeypatch):
                                         fixed_slit_mode=False)
 
     assert os.path.exists("NIRSpec_all_msa_transforms.fits")
-    assert os.path.exists("input_catalogue_shutter_matches.fits")
+    assert not os.path.exists("input_catalogue_shutter_matches.fits")
 
     # Every catalogue match is kept, shutter matches only add to them
     key = ["ID_1", "msa_file_met_id"]
@@ -624,12 +642,33 @@ def test_pipeline_init_offline_shutter_matching(tmp_path, monkeypatch):
     sh = pipe.matched[~is_cat]
     assert not set(map(tuple, sh[key].values)) & cat_keys
 
-    # Shutter matched slitlets are kept in the cut down MSA files
+    # Shutter matches are added to the cut down MSA files as sources of
+    # their own, primary in their slitlet in the dithers they're reduced in
+    assert (sh["source_id"] >= pp.SHUTTER_SOURCE_ID_OFFSET).all()
     for row in sh.itertuples():
-        shut = fits.getdata("rate_files/" + row.msametfl.strip(), 2)
-        keep = ((shut["msa_metadata_id"] == row.msa_metadata_id)
-                & (shut["slitlet_id"] == row.slitlet_id))
-        assert keep.any()
+        msa = row.msametfl.strip()
+        used = pipe.source_dithers[(msa, row.msa_metadata_id,
+                                    row.source_id)]["used"]
+        assert used
+
+        # By default they're reduced in every dither they're found on an
+        # open shutter in, even if shared or with contaminated backgrounds
+        hits = pipe.shutter_hits
+        hits = hits[(hits["msa_file"] == msa)
+                    & (hits["source_id"] == row.source_id)
+                    & (hits["msa_metadata_id"] == row.msa_metadata_id)]
+        assert used == set(hits["dither_point_index"].astype(int))
+        found = set()
+        for path in glob.glob(f"rate_files/{msa}") + glob.glob(
+                f"rate_files/pass*/{msa}"):
+            shut = fits.getdata(path, "SHUTTER_INFO")
+            mine = ((shut["source_id"] == row.source_id)
+                    & (shut["primary_source"] == "Y")
+                    & (shut["slitlet_id"] == row.slitlet_id))
+            found |= set(shut["dither_point_index"][mine].tolist())
+            src = fits.getdata(path, "SOURCE_INFO")
+            assert row.source_id in src["source_id"]
+        assert found == used
 
     assert set(pipe.slit_cat["match_method"]) <= {"catalogue", "shutters"}
     assert len(pipe.slit_cat) >= len(cat_pipe.slit_cat)
@@ -814,10 +853,12 @@ def test_assign_primary_sources():
                     rows["source_id"][r]
         return out
 
-    # Pass 1 keeps every row, with the primary rows first (jwst takes the
-    # slit's position from the first non-background row)
+    # Pass 1 keeps every row but slitlet 1 in dither 3, where its target
+    # (10) isn't, with the primary rows first (jwst takes the slit's
+    # position from the first non-background row)
     rows1, prim1 = passes[0]
-    assert sorted(rows1) == list(range(len(rows["slitlet_id"])))
+    assert sorted(rows1) == [0, 1, 2, 3] + list(
+        range(6, len(rows["slitlet_id"])))
     assert np.all(np.diff(~prim1) >= 0)
     assert primaries(rows1, prim1) == {(1, 1): 10, (1, 2): 10,
                                        (2, 1): 20, (2, 2): 20, (3, 1): 31}
@@ -826,6 +867,76 @@ def test_assign_primary_sources():
     rows2, prim2 = passes[1]
     assert set(rows["slitlet_id"][rows2]) == {1}
     assert primaries(rows2, prim2) == {(1, 1): 11, (1, 2): 11, (1, 3): 11}
+
+
+def test_restrict_backgrounds():
+    """ A three shutter slitlet nodded over three dithers, modelled on
+    RUBIES jw04233002002 slitlet 170: target 1 moves from shutter 11
+    (dither 1) to 10 (2) and 12 (3). Target 2 (added from the input
+    catalogue) is in shutter 12 in dither 2 only, where target 1 is in
+    dither 3, so only dither 1 can be its background. Target 3, in its
+    own slitlet, has other sources on its shutter in both other dithers,
+    so it's dropped there. """
+    cols = ["metadata_id", "slitlet_id", "dither", "source_id", "quadrant",
+            "row", "column", "background", "primary"]
+    rows = []
+    for d, own in [(1, 11), (2, 10), (3, 12)]:
+        for c in [10, 11, 12]:
+            rows.append((1, 1, d, 1, 4, 239, c, "N" if c == own else "Y",
+                         "Y" if c == own else "N"))
+    rows.append((1, 1, 2, 2, 4, 239, 12, "N", "N"))
+    for d, src in [(1, 3), (2, 4), (3, 5)]:
+        rows.append((1, 2, d, src, 4, 100, 50, "N", "Y"))
+    t = {c: np.array(v) for c, v in zip(cols, zip(*rows))}
+
+    targets = {(1, 1), (1, 2), (1, 3)}
+    passes = mg.assign_primary_sources(
+        t["metadata_id"], t["slitlet_id"], t["dither"], t["source_id"],
+        t["background"], t["primary"], targets)
+    args = [t[c] for c in cols[:-1]]
+    out, restricted, dropped = mg.restrict_backgrounds(
+        passes, *args, targets=targets)
+
+    def prim(rows_, primary):
+        return {(int(t["slitlet_id"][i]), int(t["dither"][i]),
+                 int(t["source_id"][i])) for i in rows_[primary]}
+
+    # Target 1 keeps all its background nods in dithers 1 and 2, but in
+    # dither 3 target 2 is on its shutter (12) in dither 2. Target 2 has
+    # target 1 on its shutter in dither 3. Both use dither 1 only, in one
+    # extra pass (they're in different exposures).
+    assert prim(*out[0]) == {(1, 1, 1), (1, 2, 1)}
+    assert prim(*out[1]) == set()
+    assert len(restricted) == 1
+    rows_r, primary_r, bkg = restricted[0]
+    assert prim(rows_r, primary_r) == {(1, 3, 1), (1, 2, 2)}
+    assert bkg == {(1, 3): (1,), (1, 2): (1,)}
+    assert np.all(np.diff(~primary_r) >= 0)
+
+    # Target 3 has sources 4 and 5 on its shutter in its other dithers
+    assert dropped == [(1, 1, 3)]
+    assert not any(k[2] == 3 for p in out for k in prim(*p))
+
+    # Sources found on a shutter (occupied) also stop it being used
+    out, restricted, _ = mg.restrict_backgrounds(
+        passes, *args, targets={(1, 1)},
+        occupied={(1, 2, 4, 239, 11): {99}, (1, 3, 4, 239, 10): {1}})
+    assert (1, 2, 1) in prim(*out[0])
+    assert [r[2] for r in restricted] == [{(1, 1): (3,), (1, 3): (1,)}]
+
+    # A source just across the bar from target 2's position (shutter 12,
+    # near shutter 11) in dither 1 also stops it being used, unless the
+    # clearance is 0
+    y = np.full(len(rows), 0.5)
+    y[t["source_id"] == 2] = 0.1
+    near = {(1, 1, 4, 239, 11): {7: 0.9}}
+    _, restricted, dropped = mg.restrict_backgrounds(
+        passes, *args, targets={(1, 2)}, occupied=near, y_in_shutter=y)
+    assert dropped == [(1, 2, 2)] and not restricted
+    _, restricted, dropped = mg.restrict_backgrounds(
+        passes, *args, targets={(1, 2)}, occupied=near, y_in_shutter=y,
+        clearance=0.)
+    assert not dropped and restricted[0][2] == {(1, 2): (1,)}
 
 
 def test_unify_slit_sources():
@@ -855,12 +966,13 @@ def test_unify_slit_sources():
 def test_s2d_input_sources(tmp_path):
     pipe = object.__new__(pp.piratical_pipeline)
     msa = "jw01234001001_01_msa.fits"
+    shut_id = pp.SHUTTER_SOURCE_ID_OFFSET + 7
     pipe.slit_cat = pd.DataFrame({
-        "id": ["cat", "cat_other_config", "shut", "shut_pass2"],
+        "id": ["cat", "cat_other_config", "shut", "shut_other"],
         "msa_file": [msa] * 4, "msa_meta_id": [1, 2, 1, 1],
-        "slit_id": [-1, -1, 5, 9], "ra": [0.] * 4, "dec": [0.] * 4,
+        "slit_id": [-1, -1, 5, 5], "ra": [0.] * 4, "dec": [0.] * 4,
         "match_method": ["catalogue", "catalogue", "shutters", "shutters"],
-        "source_id": [300, 300, 200, 200],
+        "source_id": [300, 300, shut_id, shut_id + 1],
         "msa_ra": [0.] * 4, "msa_dec": [0.] * 4})
     pipe.slit_cat.index = ["x"] * 4
 
@@ -871,10 +983,17 @@ def test_s2d_input_sources(tmp_path):
     hdul[1].header.update(SLITID=5, SRCNAME="1234_300", SOURCEID=300)
     hdul.writeto(s2d)
 
-    # Slitlet 5 in pass 1 and slitlet 9 in pass 2 were given source 300
+    # Slitlet 5 in pass 1 and slitlet 9 in pass 2 were given source 300.
+    # Shutter matches are sources of their own, so they only go to their
+    # own source's s2d files, even in the same slitlet
     components = {"1234_300": {(1, msa, 1, 5), (2, msa, 1, 9)}}
     ids = pipe.s2d_input_sources(s2d, components)["id"]
-    assert sorted(ids) == ["cat", "shut"]
+    assert list(ids) == ["cat"]
+
+    hdul[1].header.update(SRCNAME=f"1234_{shut_id}", SOURCEID=shut_id)
+    hdul.writeto(s2d, overwrite=True)
+    components = {f"1234_{shut_id}": {(2, msa, 1, 5)}}
+    assert list(pipe.s2d_input_sources(s2d, components)["id"]) == ["shut"]
 
 
 def test_s2d_input_sources_fixed_slits(tmp_path):

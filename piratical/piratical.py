@@ -26,7 +26,8 @@ from .extract_1d import (extract_1d, predict_y_centroid,
                          predict_fixed_slit_mode_y)
 from .msa_geometry import (match_to_open_shutters,
                            combinable_observation_groups,
-                           assign_primary_sources, unify_slit_sources)
+                           assign_primary_sources, restrict_backgrounds,
+                           unify_slit_sources, read_msa_tables, _flag)
 from .fixed_slits import (match_to_fixed_slits, fixed_slit_id,
                           msa_slit_ids, fixed_slit_passes,
                           fixed_slit_shutter_rows, append_table_rows,
@@ -37,17 +38,31 @@ from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_msa_transforms,
                                     get_nirspec_fixed_slit_exposures,
                                     download_mast_file, decode_bytes,
-                                    positive_source_ids,
+                                    positive_source_ids, VIRTUAL_ID_OFFSET,
                                     get_current_l2_asn_files)
 from .detector_coverage import predict_detectors, DETECTORS
 
 MATCH_METHODS = ["catalogue", "shutters", "both"]
 
 # Match methods whose sources are identified by their (MSA file) source ID
-SOURCE_ID_METHODS = ["catalogue", "fixed_slit"]
+SOURCE_ID_METHODS = ["catalogue", "fixed_slit", "shutters"]
 
 # Match methods whose sources are identified by the slit they're in
-SLIT_METHODS = ["shutters", "fixed_slit_mode"]
+SLIT_METHODS = ["fixed_slit_mode"]
+
+# Input sources found on open MSA shutters are added to the MSA files as
+# sources of their own, with this plus their row in the input catalogue as
+# their source ID
+SHUTTER_SOURCE_ID_OFFSET = 800000000
+
+# Columns of the observations table after the input catalogue's columns, in
+# order (the input ID and position come first, then the catalogue's other
+# columns in their own order)
+OBSERVATION_COLUMNS = [
+    "program", "title", "proposal_pi", "RA_2", "DEC_2", "separation",
+    "grating", "filter-pupil", "exptime", "match_method", "slitlet_id",
+    "filebase", "msa", "fixed_slit", "fixed_slit_name", "n_nods",
+    "shared_shutter", "background_potentially_contaminated"]
 
 
 def cal_slit_id(h):
@@ -185,9 +200,9 @@ class piratical_pipeline:
         is calibrated and ~175 mas from header pointing alone. Defaults to
         0, which ignores this uncertainty. Positive values (e.g. 1) are
         stricter, mainly rejecting less certain matches in exposures
-        without calibrators; negative values are more lenient. The
-        astrometry and position_error_mas columns of the shutter matches
-        table record which applies to each match.
+        without calibrators; negative values are more lenient. How many
+        sources were matched with each kind of astrometry is printed when
+        the pipeline is set up.
 
     fixed_slits : bool, optional
         For match_method "shutters" or "both", also look for input sources
@@ -228,6 +243,24 @@ class piratical_pipeline:
         files aren't available) and for fixed slit mode exposures.
         Defaults to True.
 
+    remove_contaminated_backgrounds : bool, optional
+        The background of a source in an MSA slitlet is subtracted using
+        its shutter in the other dithers (nods). A nod is potentially
+        contaminated if another source is on that shutter, or within
+        contaminated_background_clearance of the source's position along
+        the slitlet, in it. Such sources are flagged (background_potentially_contaminated
+        in the observations table) either way. If True, potentially
+        contaminated nods are also left out of their background (in an
+        extra level 2 pass), and dithers with no uncontaminated nods are
+        left out of their spectrum. Defaults to False, using all nods.
+
+    contaminated_background_clearance : float, optional
+        Distance along the slitlet in shutter pitches (about 0.53 arcsec)
+        within which another source makes a background nod potentially
+        contaminated, e.g. just across the bar in the next shutter (see
+        remove_contaminated_backgrounds). Set to 0 to only check the
+        shutter. Defaults to 0.5.
+
     make_cutouts : bool, optional
         Option to make cutouts showing slit locations for each source.
 
@@ -267,7 +300,9 @@ class piratical_pipeline:
                  match_method="both", shutter_margin=0.,
                  shutter_error_margin=0., combine_observations=True,
                  fixed_slits=True, fixed_slit_mode=True,
-                 skip_empty_detectors=True):
+                 skip_empty_detectors=True,
+                 remove_contaminated_backgrounds=False,
+                 contaminated_background_clearance=0.5):
 
         if match_method not in MATCH_METHODS:
             raise ValueError(f"match_method must be one of {MATCH_METHODS}")
@@ -279,6 +314,10 @@ class piratical_pipeline:
         self.fixed_slits = fixed_slits
         self.fixed_slit_mode = fixed_slit_mode
         self.skip_empty_detectors = skip_empty_detectors
+        self.remove_contaminated_backgrounds = \
+            remove_contaminated_backgrounds
+        self.contaminated_background_clearance = \
+            contaminated_background_clearance
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.gratings = gratings
@@ -352,6 +391,14 @@ class piratical_pipeline:
         self.req_l2_asn_files = list(dict.fromkeys(req_exp["asntable"].values))
 
         self.cut_down_msa_files()
+
+        # Which observations level 3 will combine, decided now (from the
+        # cut down MSA files) so the observations table can list them
+        self.observation_groups = {}
+        if self.combine_observations:
+            self.observation_groups = self.find_observation_groups(req_exp)
+
+        self.write_observations_table()
 
         if self.skip_empty_detectors:
             self.drop_empty_detectors(req_exp)
@@ -428,55 +475,152 @@ class piratical_pipeline:
         matched = matched.reset_index(drop=True)
         matched["source_id"] = positive_source_ids(matched["source_id"])
 
-        self.matched = decode_bytes(matched)
+        matched = decode_bytes(matched)
+        matched["slitlet_id"] = self.catalogue_slitlet_ids(matched)
+        self.matched = matched
+
+    def catalogue_slitlet_ids(self, matched):
+        """ Slitlet IDs of the catalogue matches (rows of matched), from
+        the SHUTTER_INFO tables of their MSA files: the slitlet the MSA
+        source is in (and primary in, if it's in more than one) in most
+        dithers, with jwst's fixed slit IDs for fixed slit targets. Other
+        rows keep their slitlet_id, and catalogue matches not found in a
+        slitlet get -1. """
+
+        ids = matched["slitlet_id"].to_numpy(copy=True)
+        is_cat = (matched["match_method"] == "catalogue").to_numpy()
+        msa_files = matched["msa_file"].astype(str).str.strip()
+        for msa_file in np.unique(msa_files[is_cat]):
+            path = os.path.join("msa_files", msa_file)
+            if not os.path.exists(path):
+                continue
+            shut = fits.getdata(path, "SHUTTER_INFO")
+            slit = pd.DataFrame({
+                "m": np.asarray(shut["msa_metadata_id"]).astype(np.int64),
+                "s": positive_source_ids(shut["source_id"]),
+                "slit": msa_slit_ids(shut),
+                "d": np.asarray(shut["dither_point_index"]).astype(int),
+                "primary": _flag(shut["primary_source"]) == "Y",
+                "bkg": _flag(shut["background"]) == "Y"})
+            slit = slit[~slit["bkg"]]
+            slit = slit.groupby(["m", "s", "slit"], as_index=False).agg(
+                primary=("primary", "any"), n=("d", "nunique"))
+            slit = slit.sort_values(["primary", "n"], ascending=False)
+            best = slit.drop_duplicates(["m", "s"]).set_index(
+                ["m", "s"])["slit"]
+
+            rows = np.flatnonzero(is_cat & (msa_files == msa_file).to_numpy())
+            keys = zip(matched["msa_metadata_id"].to_numpy()[rows]
+                       .astype(np.int64),
+                       matched["source_id"].to_numpy()[rows].astype(np.int64))
+            ids[rows] = [best.get(k, -1) for k in keys]
+        return ids
+
+    def write_observations_table(self):
+        """ Save the table of NIRSpec observations of the input sources,
+        one row per source per 2D spectrum to be made: observations which
+        level 3 will combine (see find_observation_groups) are merged into
+        one row, with the exposure time summed over the observations the
+        source is in. """
 
         matched = self.matched.copy()
-
-        # Make catalogue to save for user detailing each s2d file to be made
-        filebase = self.matched["fileSetName"].astype(str).str.split("_")
-
-        matched["unique"] = (self.matched["source_id"].astype(str).values
-                             + "_" + filebase.str[0].values + "_"
-                             + self.matched["grating"].astype(str).values)
-
-        # Shutter matches may share a source_id (e.g. 0 for background
-        # slitlets), so also distinguish them by input ID and slitlet
-        shutter_rows = self.matched["match_method"].isin(SLIT_METHODS).values
-        matched.loc[shutter_rows, "unique"] = (
-            matched.loc[shutter_rows, "unique"] + "_"
-            + matched.loc[shutter_rows, "ID_1"].astype(str) + "_"
-            + matched.loc[shutter_rows, "slitlet_id"].astype(str))
-
-        matched = matched.drop_duplicates(subset="unique")
 
         out_cat_name = (os.path.basename(self.catalogue_name)
                         .replace(".fits", "") + "_nirspec_observations.fits")
 
-        # Calculate exptimes for each observation, probably needs more testing
-        exp_filebase = self.all_exp["fileSetName"].str.split("_").str[0]
-        exptimes = np.zeros(len(matched))
-        for i in range(len(matched)):
-            filebase = matched["fileSetName"].str.split("_").str[0].values[i]
-            grating = matched["grating"].values[i]
+        # Visit (e.g. jw01234001001) and grating/filter of each row, which
+        # together identify an observation (as in run_l3_pipeline)
+        matched["filebase"] = matched["fileSetName"].astype(str).str.split(
+            "_").str[0]
+        labels = [grating_label(g, f) for g, f in
+                  zip(matched["grating"], matched["filter-pupil"])]
+        obs_keys = matched["filebase"].values + "_" + np.array(labels)
 
-            m1 = (exp_filebase == filebase)
-            m2 = (self.all_exp["grating"] == grating)
+        # Exposure time of each source in each observation, summed over
+        # the MSA configurations (or fixed slit mode exposure sequences) of
+        # the observation it's in
+        matched["obs_key"] = obs_keys
 
-            exp = self.all_exp[m1 & m2].drop_duplicates(subset="fileSetName")
+        # Leave out sources not reduced in any dither of a configuration,
+        # e.g. with remove_contaminated_backgrounds, if every dither's
+        # background nods are potentially contaminated
+        flags, reduced = self.source_dither_flags(matched)
+        for k, v in flags.items():
+            matched[k] = v
+        if not np.all(reduced):
+            gone = matched.loc[~reduced]
+            n_gone = len(gone.drop_duplicates(["ID_1", "msa_file_met_id"]))
+            print(f"\nPiratical: {gone['ID_1'].nunique()} input sources "
+                  f"are left out of {n_gone} MSA configurations they were "
+                  "matched in, as in every dither another source is on or "
+                  "near their shutter in all their background nods: "
+                  f"{sorted(set(gone['ID_1'].astype(str)))}")
+            matched = matched[reduced].reset_index(drop=True)
 
-            exptimes[i] = exp["exptime"].sum()
-
-        matched["exptime"] = exptimes
-        matched["filebase"] = matched["fileSetName"].str.split("_").str[0]
-        cols_to_remove = ["msametfl", "asntable", "unique", "msa_file_met_id",
-                          "msa_metadata_id", "msa_file", "fileSetName",
-                          "source_id"]
+        # Exposure time and number of dither points (nods) the source's
+        # spectrum is made from, summed over the configurations of each
+        # observation
+        matched["exptime"], matched["n_nods"] = \
+            self.config_exptimes(matched)
+        obs_index = pd.MultiIndex.from_arrays(
+            [matched["ID_1"], matched["obs_key"]])
+        for k in ["exptime", "n_nods"]:
+            per_config = matched.groupby(
+                ["ID_1", "obs_key", "msa_file_met_id"])[k].max()
+            per_obs = per_config.groupby(level=[0, 1]).sum(min_count=1)
+            matched[k] = per_obs.reindex(obs_index).values
 
         # Get rid of duplicate rows when multiple msa file sources match
-        # the same input catalogue source in the same set of exposures
-        matched = matched.drop_duplicates(["ID_1", "grating", "filebase"])
+        # the same input catalogue source in the same observation
+        flag_cols = list(flags)
+        for k in flag_cols:
+            matched[k] = matched.groupby(["ID_1", "obs_key"])[k].transform(
+                "any").values
+        matched = matched.drop_duplicates(["ID_1", "obs_key"])
+
+        # Merge the rows of observations level 3 will combine, naming them
+        # by the visits of the combined product (as its 2D spectrum is)
+        groups = getattr(self, "observation_groups", {}) or {}
+
+        def product_key(key):
+            group = groups.get(key, [key])
+            return ("+".join(k.split("_", 1)[0] for k in group) + "_"
+                    + key.split("_", 1)[1])
+
+        matched["product_key"] = [product_key(k) for k in matched["obs_key"]]
+        merged = matched.groupby(["ID_1", "product_key"], sort=False)
+        for k in flag_cols:
+            matched[k] = merged[k].transform("any").values
+        exptime = merged["exptime"].transform("sum")
+        n_nods = merged["n_nods"].transform(
+            lambda x: x.sum(min_count=1))
+        matched["exptime"] = exptime.values
+        matched["n_nods"] = n_nods.values
+        matched = matched.drop_duplicates(["ID_1", "product_key"])
+        matched["filebase"] = matched["product_key"].str.split("_").str[0]
+
+        cols_to_remove = ["msametfl", "asntable", "msa_file_met_id",
+                          "msa_metadata_id", "msa_file", "fileSetName",
+                          "source_id", "obs_key", "product_key",
+                          "id_msam_msafile", "input_index", "n_dithers",
+                          "edge_distance_mas", "position_error_mas"]
+        cols_to_remove = [c for c in cols_to_remove if c in matched]
 
         matched = matched.drop(columns=cols_to_remove)
+
+        # Name of the fixed slit for fixed slit spectra, plus flags saying
+        # whether each spectrum comes from a fixed slit or the MSA
+        fs_name = matched.pop("fixed_slit") if "fixed_slit" in matched \
+            else pd.Series("", index=matched.index)
+        is_fs = matched["match_method"].isin(["fixed_slit", "fixed_slit_mode"])
+        matched["fixed_slit_name"] = np.where(is_fs, fs_name.astype(str), "")
+        matched["fixed_slit"] = is_fs.values
+        matched["msa"] = ~is_fs.values
+
+        first = ["ID_1", "RA_1", "DEC_1"]
+        last = [c for c in OBSERVATION_COLUMNS if c in matched]
+        middle = [c for c in matched if c not in first + last]
+        matched = matched[first + middle + last]
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
 
         # Code to make cutouts showing slit locations
@@ -547,26 +691,22 @@ class piratical_pipeline:
         matched["separation"] = d2d.arcsec
         matched["match_method"] = "catalogue"
         matched["slitlet_id"] = -1
+        matched["input_index"] = idx_cat
 
         return matched
 
     def get_shutter_matches(self, cat):
-        """ Find input sources which fell on open MSA shutters. """
+        """ Find input sources which fell on open MSA shutters. Each is
+        given the source ID SHUTTER_SOURCE_ID_OFFSET plus its row in the
+        input catalogue, under which it is added to the MSA files in
+        cut_down_msa_files, in the dithers in which it's on an open
+        shutter. """
 
         hits = match_to_open_shutters(
             cat["RA_1"].values, cat["DEC_1"].values, self.transforms,
             margin_mas=1000.*self.shutter_margin,
             error_margin=self.shutter_error_margin,
             ids=np.arange(len(cat)))
-
-        # Save the full table, one row per source per exposure
-        out = hits.copy()
-        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
-        out = out.drop(columns=["input_index"])
-        self.shutter_matches = out
-        out_name = (os.path.basename(self.catalogue_name)
-                    .replace(".fits", "") + "_shutter_matches.fits")
-        Table.from_pandas(out).write(out_name, overwrite=True)
 
         tr = self.transforms
         ok = tr["fit_ok"].astype(bool)
@@ -575,9 +715,23 @@ class piratical_pipeline:
         counts = hits.drop_duplicates(["input_index", "astrometry"])
         counts = counts.groupby("astrometry")["input_index"].nunique()
         print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
-              f"fall on open shutters, see {out_name} (by astrometry: "
+              f"fall on open shutters (by astrometry: "
               f"{counts.to_dict()}). {n_failed} of {len(tr)} archival "
               "exposures have no astrometry and could not be tested.")
+
+        hits = hits.drop_duplicates(["input_index", "msa_file",
+                                     "msa_metadata_id",
+                                     "dither_point_index"])
+        for c in ["input_index", "msa_metadata_id", "dither_point_index",
+                  "shutter_quadrant", "shutter_row", "shutter_column",
+                  "slitlet_id"]:
+            hits[c] = hits[c].astype(np.int64)
+        hits["msa_file"] = hits["msa_file"].str.strip()
+        hits["source_id"] = SHUTTER_SOURCE_ID_OFFSET + hits["input_index"]
+
+        # Kept per dither for adding the sources to the MSA files, and
+        # checking the shutters used for background subtraction
+        self.shutter_hits = hits.reset_index(drop=True)
 
         # One row per input source per slitlet per MSA configuration
         keys = ["input_index", "msa_file", "msa_metadata_id", "slitlet_id"]
@@ -585,7 +739,7 @@ class piratical_pipeline:
             n_dithers=("dither_point_index", "nunique"),
             edge_distance_mas=("edge_distance_mas", "max"),
             position_error_mas=("position_error_mas", "min"),
-            slitlet_source_id=("slitlet_source_id", "first"))
+            source_id=("source_id", "first"))
 
         hits["msa_file_met_id"] = (hits["msa_file"].str.strip() + "_"
                                    + hits["msa_metadata_id"].astype(str))
@@ -602,14 +756,14 @@ class piratical_pipeline:
         matched = pd.concat([cat_rows.reset_index(drop=True),
                              matched.reset_index(drop=True)], axis=1)
 
-        matched["source_id"] = matched["slitlet_source_id"]
         matched["program"] = matched["msa_file"].str[2:7].astype(int)
-        matched["RA_2"] = np.nan
-        matched["DEC_2"] = np.nan
-        matched["separation"] = np.nan
+        # The source is added to the MSA file at its input position
+        matched["RA_2"] = matched["RA_1"]
+        matched["DEC_2"] = matched["DEC_1"]
+        matched["separation"] = 0.
         matched["match_method"] = "shutters"
 
-        return matched.drop(columns=["input_index", "slitlet_source_id"])
+        return matched.drop(columns=["input_index"])
 
     def get_fixed_slit_matches(self, cat):
         """ Find input sources which fell in the fixed slits of MSA
@@ -633,17 +787,8 @@ class piratical_pipeline:
         hits["source_id"] = FS_SOURCE_ID_OFFSET + hits["input_index"]
         hits["msa_file"] = hits["msa_file"].str.strip()
 
-        out = hits.copy()
-        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
-        out = out.drop(columns=["input_index"])
-        out_name = (os.path.basename(self.catalogue_name)
-                    .replace(".fits", "") + "_fixed_slit_matches.fits")
-        if len(out):
-            Table.from_pandas(out).write(out_name, overwrite=True)
-
         print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
-              f"fall in the fixed slits of MSA exposures"
-              + (f", see {out_name}." if len(out) else "."))
+              f"fall in the fixed slits of MSA exposures.")
 
         # Kept per dither for adding the sources to the MSA files
         self.fixed_slit_hits = hits
@@ -727,21 +872,12 @@ class piratical_pipeline:
         hits["msa_file_met_id"] = [fixed_slit_mode_config(f)
                                    for f in hits["fileSetName"]]
 
-        out = hits.drop(columns=["msa_file", "msa_metadata_id",
-                                 "n_calibrators"])
-        out.insert(0, "ID", cat["ID_1"].values[out["input_index"].values])
-        out = out.drop(columns=["input_index"])
-        out_name = (os.path.basename(self.catalogue_name)
-                    .replace(".fits", "") + "_fixed_slit_mode_matches.fits")
-        if len(out):
-            Table.from_pandas(out).write(out_name, overwrite=True)
-
         counts = hits.drop_duplicates(["input_index", "astrometry"])
         counts = counts.groupby("astrometry")["input_index"].nunique()
         print(f"\nPiratical: {hits['input_index'].nunique()} input sources "
               "fall in the fixed slits of fixed slit mode exposures"
-              + (f", see {out_name} (by astrometry: {counts.to_dict()})."
-                 if len(out) else "."))
+              + (f" (by astrometry: {counts.to_dict()})." if len(hits)
+                 else "."))
 
         columns = list(cat.columns) + [
             "msa_file", "msa_metadata_id", "fixed_slit", "slitlet_id",
@@ -802,8 +938,17 @@ class piratical_pipeline:
         cat_rows = self.matched["match_method"] == "catalogue"
         msametfl = self.matched["msametfl"].str.strip()
 
-        # MSA files (and metadata IDs) needing extra level 2 passes, by pass
+        # MSA files (and metadata IDs) needing extra level 2 passes, by
+        # pass, with the (metadata ID, dither) exposures in each pass and
+        # the background dithers of passes with restricted backgrounds
         self.extra_l2_passes = {}
+        self.pass_dithers = {}
+        self.pass_backgrounds = {}
+
+        # Dithers each matched source (by MSA file, metadata ID and source
+        # ID) is reduced in, and those it isn't or has a restricted
+        # background in, and why (see source_dither_flags)
+        self.source_dithers = {}
         for old_pass in glob.glob("rate_files/pass*/*_msa.fits"):
             os.remove(old_pass)
 
@@ -835,7 +980,10 @@ class piratical_pipeline:
                              "DEC_2"]].merge(
                     shut_df.drop_duplicates(), on="id_msam_msafile")]
 
-                # Slitlets with input sources on their open shutters
+                cat_m = m
+
+                # Slitlets with input sources on their open shutters, added
+                # to the MSA file as sources of their own
                 shutter_rows = self.matched["match_method"] == "shutters"
                 m = self.matched[shutter_rows & (msametfl == msa_file)]
                 m = m.rename(columns={"msa_metadata_id": "msa_meta_id",
@@ -843,6 +991,9 @@ class piratical_pipeline:
                 wanted.append(m[["ID_1", "RA_1", "DEC_1", "match_method",
                                  "msa_meta_id", "slit_id", "source_id",
                                  "RA_2", "DEC_2"]])
+                sh_hits = self.shutter_matches_to_add(msa_file, m)
+                targets |= set(zip(m["msa_meta_id"].astype(np.int64),
+                                   m["source_id"].astype(np.int64)))
 
                 keys = set(zip(*[pd.concat(wanted)[c].astype(np.int64)
                                  for c in ["msa_meta_id", "slit_id"]]))
@@ -878,6 +1029,10 @@ class piratical_pipeline:
                 msam[2].data["source_id"] = positive_source_ids(
                     msam[2].data["source_id"])
 
+                # Add the input sources on open shutters (noting the
+                # dithers in which another source is on their shutter)
+                shared = self.add_shutter_sources(msam, sh_hits, msa_file)
+
                 # Make the matched sources the primary source of their
                 # slitlets wherever they're in them, with extra level 2
                 # passes for slitlets containing several matched sources
@@ -886,6 +1041,24 @@ class piratical_pipeline:
                     shut["msa_metadata_id"], msa_slit_ids(shut),
                     shut["dither_point_index"], shut["source_id"],
                     shut["background"], shut["primary_source"], targets)
+
+                # Find the targets with other sources on or near their
+                # shutter in background nods, and optionally leave those
+                # nods out of their background, in passes of their own
+                clean_passes, restricted, dropped = restrict_backgrounds(
+                    passes, shut["msa_metadata_id"], msa_slit_ids(shut),
+                    shut["dither_point_index"], shut["source_id"],
+                    shut["shutter_quadrant"], shut["shutter_row"],
+                    shut["shutter_column"], shut["background"], targets,
+                    self.occupied_shutters(msa_file, cat_m),
+                    y_in_shutter=shut["estimated_source_in_shutter_y"],
+                    clearance=self.contaminated_background_clearance)
+                contaminated = self.contaminated_targets(
+                    shut, restricted, dropped, targets)
+                if self.remove_contaminated_backgrounds:
+                    passes = clean_passes
+                else:
+                    restricted, dropped = [], []
 
                 # Add input sources in the fixed slits, in further passes
                 # where they share a fixed slit in a dither
@@ -906,8 +1079,17 @@ class piratical_pipeline:
                 passes += [(np.array([], int), np.array([], bool))] * (
                     n_pass - len(passes))
 
+                # Then the passes with restricted backgrounds
+                backgrounds = {}
+                for rows, primary, bkg in restricted:
+                    passes.append((rows, primary))
+                    backgrounds[len(passes)] = bkg
+
+                self.record_source_dithers(msa_file, full, passes, targets,
+                                           fs_hits, shared, contaminated)
+
                 if len(fs_hits):
-                    self.add_fixed_slit_sources(msam, fs_hits, msa_file)
+                    self.add_input_sources(msam, fs_hits, msa_file)
 
                 for p, (rows, primary) in enumerate(passes, start=1):
                     data = full[rows]
@@ -927,13 +1109,40 @@ class piratical_pipeline:
                                      overwrite=True)
                         continue
 
+                    if len(data) == 0:
+                        continue
+
                     pass_dir = f"rate_files/pass{p}"
                     os.makedirs(pass_dir, exist_ok=True)
                     msam.writeto(f"{pass_dir}/{msa_file}", overwrite=True)
                     self.extra_l2_passes.setdefault(p, {})[msa_file] = \
                         set(np.unique(data["msa_metadata_id"]).tolist())
+                    self.pass_dithers.setdefault(p, {})[msa_file] = set(zip(
+                        data["msa_metadata_id"].astype(int).tolist(),
+                        data["dither_point_index"].astype(int).tolist()))
+                    if p in backgrounds:
+                        self.pass_backgrounds.setdefault(p, {})[
+                            msa_file] = backgrounds[p]
 
             slit_cats.append(wanted)
+
+        status = list(self.source_dithers.values())
+        counts = {k: sum(bool(v[k]) for v in status)
+                  for k in ["shared", "contaminated"]}
+        if any(counts.values()):
+            action = ("left out of their background subtraction (and "
+                      "dithers with no other nods left out)"
+                      if self.remove_contaminated_backgrounds else
+                      "still used (set remove_contaminated_backgrounds=True "
+                      "to leave them out)")
+            print(f"\nPiratical: of the matched sources in MSA "
+                  f"configurations, {counts['shared']} share their shutter "
+                  "with another source in some dithers, and "
+                  f"{counts['contaminated']} have other sources on or near "
+                  "their shutter in some of their background nods, which "
+                  f"are {action}. See the shared_shutter and "
+                  "background_potentially_contaminated columns of the "
+                  "observations table.")
 
         # Fixed slit mode exposures: the slits containing input sources in
         # each exposure sequence (see fixed_slit_mode_config)
@@ -1025,17 +1234,175 @@ class piratical_pipeline:
             [fixed_slit_id(s) for s in hits["fixed_slit"]])]
         return hits[np.array(mask, dtype=bool)].reset_index(drop=True)
 
-    def add_fixed_slit_sources(self, msam, fs_hits, msa_file):
-        """ Add the input sources found in fixed slits to the SOURCE_INFO
-        table of an open MSA file, with stellarity -1 so they're treated
-        as point sources, like fixed slit mode targets. """
+    def shutter_matches_to_add(self, msa_file, matched):
+        """ Per dither positions of the input sources on open shutters of
+        an MSA file to add to it, for the shutter matches (rows of
+        self.matched, with msa_meta_id and slit_id columns) kept after
+        the grating and program cuts. """
+
+        hits = getattr(self, "shutter_hits", None)
+        if hits is None or len(matched) == 0:
+            return pd.DataFrame(columns=[
+                "source_id", "input_index", "msa_metadata_id",
+                "dither_point_index", "shutter_quadrant", "shutter_row",
+                "shutter_column", "slitlet_id", "x_in_shutter",
+                "y_in_shutter", "ra", "dec"])
+
+        keep = set(zip(matched["source_id"].astype(np.int64),
+                       matched["msa_meta_id"].astype(np.int64),
+                       matched["slit_id"].astype(np.int64)))
+        hits = hits[hits["msa_file"] == msa_file]
+        mask = [k in keep for k in zip(hits["source_id"],
+                                       hits["msa_metadata_id"],
+                                       hits["slitlet_id"])]
+        return hits[np.array(mask, dtype=bool)].reset_index(drop=True)
+
+    def add_shutter_sources(self, msam, hits, msa_file):
+        """ Add input sources found on open shutters (from
+        shutter_matches_to_add) to the SHUTTER_INFO and SOURCE_INFO tables
+        of an open (cut down) MSA file, in each dither they're found in: a
+        SHUTTER_INFO row copied from the shutter's, with the source's ID
+        and position in the shutter.
+
+        Returns the (metadata ID, dither, source ID) of the hits whose
+        shutter has another source on it in that dither. """
+
+        if len(hits) == 0:
+            return []
+
+        data = msam[2].data
+        key_cols = ["msa_metadata_id", "dither_point_index",
+                    "shutter_quadrant", "shutter_row", "shutter_column"]
+        rows_of = {}
+        for i, k in enumerate(zip(*[np.asarray(data[c]).astype(np.int64)
+                                    for c in key_cols])):
+            rows_of.setdefault(k, []).append(i)
+
+        sid = np.asarray(data["source_id"]).astype(np.int64)
+        bkg = _flag(data["background"]) == "Y"
+
+        hit_keys = list(zip(*[hits[c].astype(np.int64) for c in key_cols]))
+        n_hits = pd.Series(hit_keys, dtype=object).value_counts().to_dict()
+
+        add, shared = [], []
+        for j, k in enumerate(hit_keys):
+            idx = rows_of.get(k, [])
+            if not idx:
+                continue
+            other = any(0 < sid[i] < VIRTUAL_ID_OFFSET and not bkg[i]
+                        for i in idx)
+            if other or n_hits[k] > 1:
+                shared.append((int(k[0]), int(k[1]),
+                               int(hits["source_id"].iloc[j])))
+            add.append((idx[0], j))
+
+        if not add:
+            return shared
+
+        h = hits.iloc[[j for _, j in add]]
+        rows = {c: np.asarray(data[c])[[i for i, _ in add]].copy()
+                for c in data.columns.names}
+        rows["source_id"] = h["source_id"].values
+        rows["background"] = np.full(len(h), "N")
+        rows["primary_source"] = np.full(len(h), "N")
+        rows["estimated_source_in_shutter_x"] = h["x_in_shutter"].values
+        rows["estimated_source_in_shutter_y"] = h["y_in_shutter"].values
+        if "id_msam_msafile" in rows:
+            rows["id_msam_msafile"] = [
+                f"{s}_{m}_{msa_file}" for s, m in
+                zip(h["source_id"], h["msa_metadata_id"])]
+        msam[2] = append_table_rows(msam[2], rows)
+
+        self.add_input_sources(msam, h, msa_file)
+        return shared
+
+    def occupied_shutters(self, msa_file, cat_matched):
+        """ Shutters of an MSA file input sources were found on, by
+        (metadata ID, dither, quadrant, row, column), with the source IDs
+        they have in the MSA file (their MSA source's for those matched to
+        the MSA catalogue, cat_matched, rows of self.matched, otherwise
+        their shutter match ID) and their positions in the shutter. """
+
+        hits = getattr(self, "shutter_hits", None)
+        if hits is None or len(hits) == 0:
+            return {}
+
+        msa_ids = {}
+        if "input_index" in cat_matched:
+            for i, m, s in zip(cat_matched["input_index"],
+                               cat_matched["msa_metadata_id"],
+                               cat_matched["source_id"]):
+                msa_ids.setdefault((int(m), int(i)), set()).add(int(s))
+
+        hits = hits[hits["msa_file"] == msa_file]
+        occupied = {}
+        for row in hits.itertuples():
+            key = (row.msa_metadata_id, row.dither_point_index,
+                   row.shutter_quadrant, row.shutter_row,
+                   row.shutter_column)
+            ids = msa_ids.get((row.msa_metadata_id, row.input_index),
+                              {row.source_id})
+            occupied.setdefault(key, {}).update(
+                {i: row.y_in_shutter for i in ids})
+        return occupied
+
+    def contaminated_targets(self, data, restricted, dropped, targets):
+        """ (metadata ID, dither, source ID) of the targets with
+        potentially contaminated background nods, from the outputs of
+        restrict_backgrounds for SHUTTER_INFO table data. """
+
+        m_all = np.asarray(data["msa_metadata_id"]).astype(int)
+        d_all = np.asarray(data["dither_point_index"]).astype(int)
+        s_all = np.asarray(data["source_id"]).astype(np.int64)
+        out = {(int(m), int(d), int(s)) for m, d, s in dropped}
+        for rows, primary, _ in restricted:
+            for i in np.asarray(rows)[np.asarray(primary, bool)]:
+                if (m_all[i], s_all[i]) in targets:
+                    out.add((int(m_all[i]), int(d_all[i]), int(s_all[i])))
+        return out
+
+    def record_source_dithers(self, msa_file, data, passes, targets,
+                              fs_hits, shared, contaminated):
+        """ Record the dithers each matched source of an MSA file is
+        reduced in (primary in a pass, or added to a fixed slit), and
+        those in which another source shares its shutter (shared) or its
+        background nods are potentially contaminated (contaminated, see
+        restrict_backgrounds), in self.source_dithers. """
+
+        def entry(m, s):
+            return self.source_dithers.setdefault(
+                (msa_file, int(m), int(s)),
+                {"used": set(), "shared": set(), "contaminated": set()})
+
+        m_all = np.asarray(data["msa_metadata_id"]).astype(int)
+        d_all = np.asarray(data["dither_point_index"]).astype(int)
+        s_all = np.asarray(data["source_id"]).astype(np.int64)
+        for rows, primary in passes:
+            for i in np.asarray(rows)[np.asarray(primary, bool)]:
+                if (m_all[i], s_all[i]) in targets:
+                    entry(m_all[i], s_all[i])["used"].add(d_all[i])
+
+        for row in fs_hits.itertuples():
+            entry(row.msa_metadata_id, row.source_id)["used"].add(
+                int(row.dither_point_index))
+
+        for m, d, s in shared:
+            entry(m, s)["shared"].add(d)
+        for m, d, s in contaminated:
+            entry(m, s)["contaminated"].add(d)
+
+    def add_input_sources(self, msam, hits, msa_file):
+        """ Add input sources (found in fixed slits or on open shutters)
+        to the SOURCE_INFO table of an open MSA file, at their input
+        catalogue position, with stellarity -1 so they're treated as point
+        sources, like fixed slit mode targets. """
 
         src = msam["SOURCE_INFO"]
-        sources = fs_hits.drop_duplicates("source_id")
+        sources = hits.drop_duplicates("source_id")
         clash = np.isin(sources["source_id"].values,
                         np.asarray(src.data["source_id"]).astype(np.int64))
         if np.any(clash):
-            raise ValueError(f"Fixed slit source IDs clash with sources in "
+            raise ValueError(f"Piratical source IDs clash with sources in "
                              f"{msa_file}: {sources['source_id'][clash]}")
 
         program = int(msa_file[2:7])
@@ -1244,10 +1611,15 @@ class piratical_pipeline:
     def extra_l2_associations(self, l2_asn_files):
         """ Level 2 associations for the extra passes made over exposures
         whose MSA configuration has several matched sources in one
-        slitlet (see msa_geometry.assign_primary_sources). Pass n uses the
-        MSA file in rate_files/pass<n>, in which the n-th source of each
-        such slitlet is primary, and makes cal files named
-        <exposure>_p<n>_cal.fits. """
+        slitlet (see msa_geometry.assign_primary_sources), or sources
+        whose background must leave out some nods (see
+        msa_geometry.restrict_backgrounds). Pass n uses the MSA file in
+        rate_files/pass<n>, in which the n-th source of each such slitlet
+        is primary, and makes cal files named <exposure>_p<n>_cal.fits.
+        Exposures (dither points, from the PATT_NUM header keyword, as
+        jwst uses) with no slits in a pass are skipped, and passes with
+        restricted backgrounds only keep the background members from the
+        dither points allowed. """
 
         passes = getattr(self, "extra_l2_passes", {})
         if not passes:
@@ -1277,6 +1649,21 @@ class piratical_pipeline:
                 if metid not in configs.get(msa_file, set()):
                     continue
 
+                dither = self.pattern_number(science[0])
+                dithers = getattr(self, "pass_dithers", {}).get(
+                    p, {}).get(msa_file)
+                if (dither is not None and dithers is not None
+                        and (metid, dither) not in dithers):
+                    continue
+
+                bkg = getattr(self, "pass_backgrounds", {}).get(
+                    p, {}).get(msa_file, {}).get((metid, dither))
+                if bkg is not None:
+                    product["members"] = [
+                        m for m in product["members"]
+                        if m["exptype"] != "background"
+                        or self.pattern_number(m["expname"]) in bkg]
+
                 # The pass directory holds the pass's MSA file, which jwst
                 # looks for next to the association, and links to the
                 # exposures
@@ -1293,6 +1680,22 @@ class piratical_pipeline:
                 asn_list.append(out)
 
         return asn_list
+
+    def pattern_number(self, expname):
+        """ Dither point (PATT_NUM) of an exposure in rate_files, None if
+        the file can't be read. """
+
+        if not hasattr(self, "_pattern_numbers"):
+            self._pattern_numbers = {}
+        if expname not in self._pattern_numbers:
+            try:
+                n = fits.getheader("rate_files/" + os.path.basename(
+                    expname)).get("PATT_NUM")
+                n = None if n is None else int(n)
+            except OSError:
+                n = None
+            self._pattern_numbers[expname] = n
+        return self._pattern_numbers[expname]
 
     def run_l3_pipeline(self, delete_existing_outputs=False):
 
@@ -1532,46 +1935,162 @@ class piratical_pipeline:
 
         return cat[catalogue | shutters].drop_duplicates("id")
 
-    def combine_observation_groups(self, groups):
-        """ Merge level 3 groups (one per visit and grating/filter) for
-        observations of the same program which can be combined, e.g. one
-        pointing split across several observations. See
-        msa_geometry.combinable_observation_groups for the checks made.
-        Merged groups are named by their visits joined with "+". """
+    def config_exptimes(self, matched):
+        """ Exposure time of the source of each row of matched in its MSA
+        configuration (or fixed slit mode exposure sequence): the total
+        exposure time of the configuration's exposures, times the fraction
+        of its dither points (nods) the source is reduced in (see
+        source_dither_flags). Also returns the number of dither points
+        (exposures for fixed slit mode) the source is reduced in, NaN
+        where unknown. """
 
-        if "msametfl" not in self.all_exp.columns:
-            return groups
+        exp = self.all_exp.drop_duplicates(subset="fileSetName")
+        configs = exp["msa_file_met_id"].astype(str).str.strip().values
+        total = exp["exptime"].astype(float).groupby(configs).sum()
+        n_exp = pd.Series(configs).value_counts()
 
-        exp_msa = self.all_exp.drop_duplicates("fileSetName")
-        exp_msa = dict(zip(exp_msa["fileSetName"].str.strip(),
-                           exp_msa["msametfl"].str.strip()))
+        # Dither points of each configuration, and those of each MSA source
+        msa_dithers = {}
 
-        # Only groups with the same grating/filter can be combined
+        def dithers(msa_file, metid):
+            if (msa_file, metid) not in msa_dithers:
+                path = os.path.join("msa_files", msa_file)
+                if not os.path.exists(path):
+                    return None
+                shut, _ = read_msa_tables(path)
+                shut["source_id"] = positive_source_ids(shut["source_id"])
+                for m, sh in shut.groupby("msa_metadata_id"):
+                    msa_dithers[(msa_file, int(m))] = (
+                        sh["dither_point_index"].nunique(),
+                        sh.groupby("source_id")["dither_point_index"]
+                        .nunique())
+            return msa_dithers.get((msa_file, metid))
+
+        n_dithers = (matched["n_dithers"] if "n_dithers" in matched
+                     else pd.Series(np.nan, index=matched.index))
+        used = getattr(self, "source_dithers", {})
+        out = np.zeros(len(matched))
+        n_used = np.full(len(matched), np.nan)
+        for i, (config, method, msa_file, metid, source_id, n_in) in \
+                enumerate(zip(matched["msa_file_met_id"].astype(str)
+                              .str.strip(), matched["match_method"],
+                              matched["msa_file"].astype(str).str.strip(),
+                              matched["msa_metadata_id"],
+                              matched["source_id"], n_dithers)):
+
+            n_total = None
+            if method == "fixed_slit_mode":
+                n_total = n_exp.get(config)
+            else:
+                d = dithers(msa_file, int(metid))
+                if d is not None:
+                    n_total = d[0]
+                    if method == "catalogue":
+                        n_in = d[1].get(int(source_id), np.nan)
+                key = (msa_file, int(metid), int(source_id))
+                if key in used:
+                    n_in = len(used[key]["used"])
+
+            frac = 1.
+            if np.isfinite(n_in) and n_in >= 0:
+                n_used[i] = min(n_in, n_total) if n_total else n_in
+                if n_total:
+                    frac = min(n_in/n_total, 1.)
+            out[i] = total.get(config, 0.)*frac
+
+        return out, n_used
+
+    def source_dither_flags(self, matched):
+        """ Whether the source of each row of matched has another source
+        on its shutter (shared_shutter) or potentially contaminated
+        background nods (background_potentially_contaminated) in any
+        dither of its MSA configuration, and whether it's reduced in any
+        dither at all (see cut_down_msa_files). """
+
+        status = getattr(self, "source_dithers", {})
+        flags = {k: np.zeros(len(matched), dtype=bool) for k in
+                 ["shared_shutter", "background_potentially_contaminated"]}
+        reduced = np.ones(len(matched), dtype=bool)
+        for i, key in enumerate(zip(
+                matched["msa_file"].astype(str).str.strip(),
+                matched["msa_metadata_id"], matched["source_id"])):
+            if key[0] in ("", "nan") or not np.isfinite(float(key[1])):
+                continue
+            st = status.get((key[0], int(key[1]), int(key[2])))
+            if st is None:
+                continue
+            flags["shared_shutter"][i] = bool(st["shared"])
+            flags["background_potentially_contaminated"][i] = bool(
+                st["contaminated"])
+            reduced[i] = bool(st["used"])
+        return flags, reduced
+
+    def find_observation_groups(self, req_exp):
+        """ Decide which observations (visit + grating/filter) of the
+        exposures in req_exp level 3 should combine, e.g. one pointing
+        split across several observations. See
+        msa_geometry.combinable_observation_groups for the checks made,
+        which use the cut down MSA files in rate_files. Returns a dict
+        mapping the key of each observation in a group of two or more
+        (e.g. jw01234001001_G140M) to the sorted keys of its group. """
+
+        if "msametfl" not in req_exp.columns:
+            return {}
+
+        exp = req_exp.drop_duplicates("fileSetName")
+
+        # Only observations with the same grating/filter can be combined,
+        # and fixed slit mode observations (no MSA file) aren't combined
         by_label = {}
-        for key, members in groups.items():
-            visit, label = key.split("_", 1)
-            msa_files = sorted({exp_msa.get("_".join(m.split("_")[:3]))
-                                for m in members} - {None, ""})
-            if not msa_files:
-                # Fixed slit mode observations aren't combined
-                by_label.setdefault(key, {})[key] = msa_files
+        for fileset, msa_file, grating, filt in zip(
+                exp["fileSetName"].astype(str).str.strip(), exp["msametfl"],
+                exp["grating"], exp["filter-pupil"]):
+            msa_file = str(msa_file).strip()
+            if not msa_file or msa_file == "nan":
                 continue
-            by_label.setdefault(label, {})[key] = msa_files
+            label = grating_label(grating, filt)
+            key = fileset.split("_")[0] + "_" + label
+            by_label.setdefault(label, {}).setdefault(key, set()).add(
+                msa_file)
 
-        merged = {}
+        obs_groups = {}
         for label, observations in by_label.items():
-            if len(observations) == 1:
-                for key in observations:
-                    merged[key] = groups[key]
+            if len(observations) < 2:
                 continue
-
+            observations = {k: sorted(v)
+                            for k, v in sorted(observations.items())}
             for group in combinable_observation_groups(
                     observations, msa_dir="msa_files", kept_dir="rate_files"):
-                key = ("+".join(k.split("_", 1)[0] for k in sorted(group))
-                       + "_" + label)
-                merged[key] = sorted(m for k in group for m in groups[k])
+                if len(group) > 1:
+                    for k in group:
+                        obs_groups[k] = sorted(group)
 
-        return merged
+        return obs_groups
+
+    def combine_observation_groups(self, groups):
+        """ Merge level 3 groups (one per visit and grating/filter) of
+        observations which can be combined, as decided by
+        find_observation_groups when the pipeline was set up (or now, for
+        pipelines without that record). Merged groups are named by their
+        visits joined with "+". """
+
+        obs_groups = getattr(self, "observation_groups", None)
+        if obs_groups is None:
+            exp_names = {"_".join(m.split("_")[:3])
+                         for members in groups.values() for m in members}
+            req_exp = self.all_exp[self.all_exp["fileSetName"].astype(str)
+                                   .str.strip().isin(exp_names)]
+            obs_groups = self.find_observation_groups(req_exp)
+
+        merged = {}
+        for key, members in groups.items():
+            visit_keys = [k for k in obs_groups.get(key, [key])
+                          if k in groups]
+            new_key = ("+".join(k.split("_", 1)[0] for k in visit_keys)
+                       + "_" + key.split("_", 1)[1])
+            merged.setdefault(new_key, []).extend(members)
+
+        return {k: sorted(v) for k, v in merged.items()}
 
     def unique_s2d_name(self, s2d_out_name):
         """ Outputs from previous runs are overwritten, but if two products

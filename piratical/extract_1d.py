@@ -4,6 +4,7 @@ import numpy as np
 import warnings
 
 from scipy.optimize import minimize
+from astropy.io import fits
 from jwst import datamodels
 
 
@@ -67,6 +68,77 @@ def _s2d_input_cal_files(s2d, cal_dir):
             if os.path.exists(os.path.join(cal_dir, os.path.basename(m)))]
 
 
+# Slit positions read from cal file headers, by (path, modification
+# time): each cal file goes into many s2d files
+_CAL_SLIT_CACHE = {}
+
+
+def _cal_slit_positions(cal_file):
+    """ The MSA configuration, dither position and, for each source ID,
+    the slitlet IDs and header WCS sky positions of the slitlet centres
+    (the centroid of each slit's S_REGION footprint, which agrees with
+    the WCS to ~0.2 mas) of the slits in a cal file, from its FITS
+    headers (opening the data model, with every slit's WCS, is slow). """
+
+    key = (os.path.abspath(cal_file), os.path.getmtime(cal_file))
+    if key in _CAL_SLIT_CACHE:
+        return _CAL_SLIT_CACHE[key]
+
+    with fits.open(cal_file) as h:
+        prim = h[0].header
+        metid = prim.get("MSAMETID")
+        out = {"msa_file": os.path.basename(str(prim.get("MSAMETFL", ""))),
+               "msa_metadata_id": None if metid is None else int(metid),
+               "dither": prim.get("PATT_NUM"),
+               "slits": {}}
+        for ext in h:
+            hdr = ext.header
+            if ext.name != "SCI" or "S_REGION" not in hdr:
+                continue
+            try:
+                poly = np.array(hdr["S_REGION"].split()[2:], float)
+                ra, dec = poly.reshape(-1, 2).mean(axis=0)
+                slit_id = int(hdr["SLITID"])
+                source_id = int(hdr["SOURCEID"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            out["slits"].setdefault(source_id, []).append(
+                (slit_id, float(ra), float(dec)))
+
+    _CAL_SLIT_CACHE[key] = out
+    return out
+
+
+_MSA_SLITLET_CACHE = {}
+
+
+def _msa_slitlet_centres(msa_path, metid):
+    """ (quadrant, row, centre column) of each slitlet of an MSA
+    configuration, by slitlet_id: the centre of the slitlet's open
+    shutters, as covered by its slit (see
+    jwst.assign_wcs.nirspec.get_open_msa_slits). The open shutters are the
+    same in every dither (some programs give a slitlet a different ID in
+    each dither). """
+
+    key = (os.path.abspath(msa_path), metid)
+    if key not in _MSA_SLITLET_CACHE:
+        shut = fits.getdata(msa_path, "SHUTTER_INFO")
+        shut = shut[(shut["msa_metadata_id"] == metid)
+                    & (shut["shutter_quadrant"] >= 1)
+                    & (shut["shutter_quadrant"] <= 4)]
+        centres = {}
+        for slit_id in np.unique(shut["slitlet_id"]):
+            rows = shut[shut["slitlet_id"] == slit_id]
+            rows = rows[rows["dither_point_index"]
+                        == rows["dither_point_index"][0]]
+            cols = rows["shutter_column"]
+            centres[int(slit_id)] = (
+                int(rows["shutter_quadrant"][0]), float(rows["shutter_row"][0]),
+                0.5*(float(cols.min()) + float(cols.max())))
+        _MSA_SLITLET_CACHE[key] = centres
+    return _MSA_SLITLET_CACHE[key]
+
+
 def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir="msa_files",
                             transforms=None, max_offset_arcsec=1.,
                             return_dither_mismatch=False):
@@ -94,48 +166,46 @@ def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir="msa_files",
 
     offsets, mismatch = [], False
     for cal_file in _s2d_input_cal_files(s2d, cal_dir):
-        with datamodels.open(cal_file) as cal:
-            msa_file = os.path.basename(
-                str(cal.meta.instrument.msa_metadata_file))
-            metid = cal.meta.instrument.msa_metadata_id
-            dither = cal.meta.dither.position_number
-            slits = [sl for sl in cal.slits if sl.source_id == s2d.source_id]
-            if not slits or metid is None:
+        cal = _cal_slit_positions(cal_file)
+        slits = cal["slits"].get(s2d.source_id, [])
+        msa_file, metid = cal["msa_file"], cal["msa_metadata_id"]
+        dither = cal["dither"]
+        if not slits or metid is None:
+            continue
+
+        path = os.path.join(msa_dir, msa_file)
+        if msa_file not in transforms:
+            transforms[msa_file] = (fit_exposure_transforms([path])
+                                    if os.path.exists(path) else None)
+        tr = transforms[msa_file]
+        if tr is None or len(tr) == 0:
+            continue
+        tr = tr[(tr["msa_metadata_id"] == metid)
+                & tr["fit_ok"].astype(bool)]
+        if len(tr) == 0:
+            continue
+        centres = _msa_slitlet_centres(path, metid)
+
+        for slit_id, ra_h, dec_h in slits:
+            # MSA astrometry for the same slitlet centre, in each dither
+            c = centres.get(slit_id)
+            if c is None:
                 continue
+            best = None
+            for _, t in tr.iterrows():
+                ra_t, dec_t = shutter_to_sky(
+                    np.array([c[0]]), np.array([c[1]]), np.array([c[2]]),
+                    t, model)
+                dra = (ra_h - ra_t[0])*np.cos(np.radians(dec_h))
+                ddec = dec_h - dec_t[0]
+                sep = np.hypot(dra, ddec)*3600.
+                if best is None or sep < best[0]:
+                    best = (sep, dra, ddec, t["dither_point_index"])
 
-            if msa_file not in transforms:
-                path = os.path.join(msa_dir, msa_file)
-                transforms[msa_file] = (fit_exposure_transforms([path])
-                                        if os.path.exists(path) else None)
-            tr = transforms[msa_file]
-            if tr is None or len(tr) == 0:
-                continue
-            tr = tr[(tr["msa_metadata_id"] == metid)
-                    & tr["fit_ok"].astype(bool)]
-            if len(tr) == 0:
-                continue
-
-            for sl in slits:
-                # Header WCS sky position of the reference shutter centre
-                ra_h, dec_h, _ = sl.meta.wcs.get_transform(
-                    "slit_frame", "world")(0., 0., 2e-6)
-
-                # MSA astrometry for the same shutter, in each dither
-                best = None
-                for _, t in tr.iterrows():
-                    ra_t, dec_t = shutter_to_sky(
-                        np.array([sl.quadrant]), np.array([float(sl.xcen)]),
-                        np.array([float(sl.ycen)]), t, model)
-                    dra = (ra_h - ra_t[0])*np.cos(np.radians(dec_h))
-                    ddec = dec_h - dec_t[0]
-                    sep = np.hypot(dra, ddec)*3600.
-                    if best is None or sep < best[0]:
-                        best = (sep, dra, ddec, t["dither_point_index"])
-
-                if best is not None and best[0] < max_offset_arcsec:
-                    offsets.append(best[1:3])
-                    if dither is not None and best[3] != dither:
-                        mismatch = True
+            if best is not None and best[0] < max_offset_arcsec:
+                offsets.append(best[1:3])
+                if dither is not None and best[3] != dither:
+                    mismatch = True
 
     if return_dither_mismatch:
         return offsets, mismatch
@@ -300,8 +370,47 @@ def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
     return spec1d
 
 
+def find_trace(spec2d, spec2d_err, y_guess, y_search=3, min_snr=10):
+    """ Centroid of the most significant trace within y_search pixels of
+    y_guess, or y_guess if there's no trace with a wavelength-collapsed
+    signal to noise of at least min_snr there. """
+
+    if not y_search > 0:
+        return y_guess
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ivar = 1/spec2d_err**2
+        ivar[~np.isfinite(ivar) | ~np.isfinite(spec2d)] = 0.
+        num = np.nansum(np.where(ivar > 0, spec2d, 0.)*ivar, axis=1)
+        den = np.sum(ivar, axis=1)
+        snr = num/np.sqrt(den)
+        prof = num/den
+
+    ny = len(snr)
+    lo = max(int(np.ceil(y_guess - y_search)), 0)
+    hi = min(int(np.floor(y_guess + y_search)) + 1, ny)
+    if hi <= lo or not np.isfinite(snr[lo:hi]).any():
+        return y_guess
+
+    k = lo + np.nanargmax(snr[lo:hi])
+    if not snr[k] >= min_snr:
+        return y_guess
+
+    # Peak must be a local maximum, not the edge of a brighter trace
+    # outside the search window
+    if (k > 0 and snr[k - 1] > snr[k]) or (k < ny - 1 and snr[k + 1] > snr[k]):
+        return y_guess
+
+    sl = slice(max(k - 1, 0), min(k + 2, ny))
+    w = np.clip(np.nan_to_num(prof[sl]), 0, None)
+    if not w.sum() > 0:
+        return float(k)
+    return float(np.sum(w*np.arange(ny)[sl])/w.sum())
+
+
 def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
-               rolling_width_pix=51, out_dir="x1d_files"):
+               rolling_width_pix=51, out_dir="x1d_files", y_search=3,
+               y_search_snr=10):
     """ Optimal extraction of a 1D spectrum from an s2d file.
 
     Parameters
@@ -316,6 +425,16 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
     y_tolerance : float, optional
         Maximum distance in pixels the fitted centroid can move from the
         initial guess. Defaults to 1 pixel.
+
+    y_search : float, optional
+        If y_centroid is given, a significant trace (see y_search_snr)
+        within this many pixels of it is taken as the initial guess
+        instead, as bright sources aren't always where the MSA file
+        planned them (e.g. clumpy morphologies). Set to 0 to disable.
+
+    y_search_snr : float, optional
+        Minimum signal to noise of the wavelength-collapsed spatial
+        profile for a trace to be taken as the initial guess.
 
     y_max_width : float, optional
         Maximum Gaussian sigma of the extraction profile in pixels.
@@ -356,7 +475,8 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
     if y_centroid is None:
         y_start = np.nanargmax(profile[5:-5]) + 5
     else:
-        y_start = y_centroid
+        y_start = find_trace(spec2d, spec2d_err, y_centroid, y_search,
+                             y_search_snr)
 
     """
     # Attempt to figure out y centroids from msa metafile

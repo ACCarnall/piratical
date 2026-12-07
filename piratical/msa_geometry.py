@@ -62,10 +62,13 @@ import pandas as pd
 from astropy.io import fits
 from astropy.table import Table
 
+from .query_nirspec_archive import VIRTUAL_ID_OFFSET
+
 __all__ = ["MSAShapeModel", "load_default_shape_model", "read_msa_tables",
            "get_calibrators", "learn_msa_shape_model",
            "fit_exposure_transforms", "match_to_open_shutters",
-           "combinable_observation_groups", "assign_primary_sources", "unify_slit_sources",
+           "combinable_observation_groups", "assign_primary_sources",
+           "restrict_backgrounds", "unify_slit_sources",
            "pointing_transforms", "fit_transform_to_polygons",
            "parse_s_region", "POSITION_ERROR_MAS",
            "OPEN_FRACTION_ROW", "OPEN_FRACTION_COL", "PITCH_ROW_MAS",
@@ -667,8 +670,10 @@ def assign_primary_sources(metadata_id, slitlet_id, dither, source_id,
     order to write them (each slitlet's primary shutter first, as jwst
     takes the slit's shutter position from the first non-background
     shutter it finds), and the new primary_source flags for those rows.
-    Pass 1 keeps every row, later passes only the slitlets and dithers in
-    which their target is present.
+    Each pass only keeps a slitlet in the dithers in which its target for
+    that pass is present, so a target's products never include exposures
+    in which it isn't in the slitlet. Pass 1 also keeps slitlets with no
+    targets.
     """
 
     metadata_id = np.asarray(metadata_id).astype(np.int64)
@@ -716,18 +721,200 @@ def assign_primary_sources(metadata_id, slitlet_id, dither, source_id,
                 new_prim[flagged[0] if len(flagged) else cand[0]] = True
                 keep[idx] = True
             elif p == 0:
-                # Target not in the slitlet in this dither. If another
-                # target is primary, it's processed in its own pass, so
-                # treat the slitlet as background-only here
-                others = set(targets_here[1:])
-                if any(s in others for s in rows.loc[rows["prim"], "s"]):
-                    new_prim[idx] = False
+                # Target not in the slitlet in this dither: drop it, so
+                # the exposure isn't combined into the target's products
+                keep[idx] = False
 
         rows = np.flatnonzero(keep)
         rows = rows[np.argsort(~new_prim[rows], kind="stable")]
         passes.append((rows, new_prim[rows]))
 
     return passes
+
+
+def restrict_backgrounds(passes, metadata_id, slitlet_id, dither,
+                         source_id, quadrant, row, column, background,
+                         targets, occupied=(), y_in_shutter=None,
+                         clearance=0.5):
+    """ Check that the nods used to subtract the background of each target
+    are clean, moving targets whose background needs some nods leaving out
+    to passes of their own.
+
+    jwst subtracts the background of an MSA exposure using the exposures
+    at the other dither points (nods), so the background under a target
+    comes from the shutter it's in, in the other nods. That only works if
+    the shutter has no other source in it in those nods. The background
+    nods of a target in a dither are the other dithers in which its
+    shutter is open and the target isn't in it. One can be used if no
+    other source is assigned to the shutter in it in the MSA file or
+    listed for it in occupied (e.g. input catalogue sources found on it),
+    and no other source is within clearance shutter pitches of the
+    target's position along the slitlet (e.g. just across the bar in the
+    next shutter). This assumes nod background subtraction: with master
+    background subtraction, targets whose background nods are all dirty
+    are dropped needlessly.
+
+    Parameters
+    ----------
+    passes : list of (rows, primary) from assign_primary_sources.
+
+    metadata_id, slitlet_id, dither, source_id, quadrant, row, column,
+    background : array-like, columns of the SHUTTER_INFO table the passes
+        index (source_id with virtual sources made positive, background the
+        Y/N flag).
+
+    targets : set of (msa_metadata_id, source_id) tuples. Fixed slit
+        targets (negative slitlet IDs) are left as they are.
+
+    occupied : dict of (msa_metadata_id, dither_point_index,
+        shutter_quadrant, shutter_row, shutter_column) -> the source IDs of
+        the sources found on that shutter (any ID not a target's own for
+        unknown sources), as a set, or a dict of source ID -> position in
+        the shutter along the slitlet (as estimated_source_in_shutter_y).
+        A set of keys is also accepted, meaning unknown sources.
+
+    y_in_shutter : array-like, optional
+        estimated_source_in_shutter_y column of the SHUTTER_INFO table.
+        Positions not given are taken as the shutter centre.
+
+    clearance : float, optional
+        Distance in shutter pitches along the slitlet (about 0.53 arcsec)
+        within which other sources make a nod unusable as background, as
+        well as in the same shutter. 0 only checks the shutter.
+
+    Returns
+    -------
+    passes : the input passes, without the slitlets of targets in the
+        dithers where their background needs restricting or can't be
+        subtracted.
+
+    restricted : list of (rows, primary, backgrounds) per extra pass, for
+        the targets whose background needs restricting, where backgrounds
+        maps (msa_metadata_id, dither_point_index) to the sorted tuple of
+        dithers to use as background for that exposure. A slitlet and
+        dither is only in one pass, and every target in an exposure in a
+        pass uses the same background dithers.
+
+    dropped : list of (msa_metadata_id, dither_point_index, source_id) for
+        targets in dithers whose background nods are all dirty.
+    """
+
+    metadata_id = np.asarray(metadata_id).astype(np.int64)
+    slitlet_id = np.asarray(slitlet_id).astype(np.int64)
+    dither = np.asarray(dither).astype(np.int64)
+    source_id = np.asarray(source_id).astype(np.int64)
+    quadrant = np.asarray(quadrant).astype(np.int64)
+    row = np.asarray(row).astype(np.int64)
+    column = np.asarray(column).astype(np.int64)
+    is_bkg = _flag(background) == "Y"
+
+    y_in = (np.full(len(metadata_id), 0.5) if y_in_shutter is None
+            else np.asarray(y_in_shutter, float))
+    y_in = np.where(np.isfinite(y_in), y_in, 0.5)
+
+    # Real (not virtual) sources assigned to each open shutter in each
+    # dither, and the positions along the slitlet (in shutter pitches) of
+    # the sources in each shutter row of each exposure
+    shutters, positions = {}, {}
+
+    def add_source(key, sid, y):
+        shutters.setdefault(key, set()).add(sid)
+        positions.setdefault(key[:4], []).append((key[4] + y, sid))
+
+    for i in range(len(metadata_id)):
+        if slitlet_id[i] < 0:
+            continue
+        key = (int(metadata_id[i]), int(dither[i]), int(quadrant[i]),
+               int(row[i]), int(column[i]))
+        shutters.setdefault(key, set())
+        if 0 < source_id[i] < VIRTUAL_ID_OFFSET and not is_bkg[i]:
+            add_source(key, int(source_id[i]), y_in[i])
+
+    dithers = {}
+    for m, d in zip(metadata_id, dither):
+        dithers.setdefault(int(m), set()).add(int(d))
+
+    if not isinstance(occupied, dict):
+        occupied = {k: {-1} for k in occupied}
+    found = {}
+    for k, ids in occupied.items():
+        k = tuple(int(v) for v in k)
+        if not isinstance(ids, dict):
+            ids = {sid: 0.5 for sid in ids}
+        for sid, y in ids.items():
+            y = float(y) if np.isfinite(y) else 0.5
+            found.setdefault(k, set()).add(int(sid))
+            positions.setdefault(k[:4], []).append((k[4] + y, int(sid)))
+    targets = {(int(m), int(s)) for m, s in targets}
+
+    def dirty(key, s, pos):
+        """ Whether another source is on the shutter key, or within
+        clearance of position pos along the slitlet, in its exposure. """
+        if shutters.get(key, set()) - {s} or found.get(key, set()) - {s}:
+            return True
+        return any(sid != s and abs(p - pos) < clearance
+                   for p, sid in positions.get(key[:4], []))
+
+    out_passes, groups, dropped = [], [], []
+    for rows, primary in passes:
+        rows, primary = np.asarray(rows, int), np.asarray(primary, bool)
+        keep = np.ones(len(rows), dtype=bool)
+        group_of = {}
+        for j, i in enumerate(rows):
+            group_of.setdefault((metadata_id[i], slitlet_id[i], dither[i]),
+                                []).append(j)
+
+        for j in np.flatnonzero(primary):
+            i = rows[j]
+            m, d, s = int(metadata_id[i]), int(dither[i]), int(source_id[i])
+            if (m, s) not in targets or slitlet_id[i] < 0:
+                continue
+
+            shutter = (int(quadrant[i]), int(row[i]), int(column[i]))
+            pos = column[i] + y_in[i]
+            others = {b for b in dithers[m] - {d}
+                      if (m, b) + shutter in shutters
+                      and s not in shutters[(m, b) + shutter]}
+            clean = {b for b in others
+                     if not dirty((m, b) + shutter, s, pos)}
+            if clean == others:
+                continue
+
+            group = group_of[(metadata_id[i], slitlet_id[i], dither[i])]
+            keep[group] = False
+            if clean:
+                groups.append((m, int(slitlet_id[i]), d,
+                               tuple(sorted(int(b) for b in clean)),
+                               rows[group], primary[group]))
+            else:
+                dropped.append((m, d, s))
+
+        out_passes.append((rows[keep], primary[keep]))
+
+    # Assign the restricted slitlets to extra passes
+    restricted = []
+    for m, sl, d, clean, rows, primary in groups:
+        for p in restricted:
+            if (p["backgrounds"].get((m, d), clean) == clean
+                    and (m, sl, d) not in p["slitlets"]):
+                break
+        else:
+            p = {"rows": [], "primary": [], "backgrounds": {},
+                 "slitlets": set()}
+            restricted.append(p)
+        p["rows"].append(rows)
+        p["primary"].append(primary)
+        p["backgrounds"][(m, d)] = clean
+        p["slitlets"].add((m, sl, d))
+
+    out = []
+    for p in restricted:
+        rows = np.concatenate(p["rows"])
+        primary = np.concatenate(p["primary"])
+        order = np.argsort(~primary, kind="stable")
+        out.append((rows[order], primary[order], p["backgrounds"]))
+
+    return out_passes, out, dropped
 
 
 def _is_real_source(name, source_id):

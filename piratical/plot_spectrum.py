@@ -36,6 +36,10 @@ def plot_spectrum(s2d_file, spec1d, result, profile, out_dir="plots"):
                       orientation='horizontal')
     ax_profile.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
                        label="actual extraction centroid")
+    # Extraction profile width (+/- 1 sigma of the fitted Gaussian)
+    y_sigma = result["x"][1] + np.array([-1, 1])*result["x"][2]
+    for y in y_sigma:
+        ax_profile.axhline(y, color="blue", lw=0.5, ls=":")
     ax_profile.set_yticklabels([])
 
     # Plot 1D spectrum
@@ -82,6 +86,8 @@ def plot_spectrum(s2d_file, spec1d, result, profile, out_dir="plots"):
 
     ax2.axhline(result["x"][1], color="blue", lw=0.5, ls="--",
                 label="actual extraction centroid")
+    for y in y_sigma:
+        ax2.axhline(y, color="blue", lw=0.5, ls=":")
 
     ax2.set_facecolor('lightgray')
     ax_profile.set_ylim(ax2.get_ylim())
