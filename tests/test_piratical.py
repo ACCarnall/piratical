@@ -23,6 +23,7 @@ from piratical import piratical as pp
 from piratical import query_nirspec_archive as qna
 from piratical.extract_1d import extract_1d, rolling_extraction
 from piratical import msa_geometry as mg
+from piratical import cache
 
 DATA_DIR = os.environ.get("PIRATICAL_TEST_DATA",
                           os.path.expanduser("~/Documents/work/"
@@ -44,6 +45,20 @@ needs_msa = pytest.mark.skipif(not os.path.exists(MSA_FILE),
 needs_carnall = pytest.mark.skipif(
     not os.path.exists(os.path.join(CARNALL_DIR, "NIRSpec_all_objects.fits")),
     reason="carnall2023b test data not available")
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache(tmp_path_factory, monkeypatch):
+    """ Use an empty cache folder for each test, never the user's, and
+    never update it from MAST just because it's old (only fill it in where
+    a table is missing). """
+    path = str(tmp_path_factory.mktemp("cache"))
+    monkeypatch.setenv(cache.CACHE_ENV, path)
+    monkeypatch.setattr(cache, "_cache_dir", None)
+    cache.set_cache_dir(path)
+    monkeypatch.setattr(
+        cache, "needs_update",
+        lambda name, max_age_days: not os.path.exists(cache.path(name)))
 
 
 @pytest.fixture(autouse=True)
@@ -600,7 +615,7 @@ def test_header_pointing_offsets(monkeypatch):
 
     with datamodels.open(s2d) as m:
         offsets, mismatch = header_pointing_offsets(
-            m, return_dither_mismatch=True)
+            m, msa_dir="msa_files", return_dither_mismatch=True)
 
     # One offset per input exposure (and detector), small and consistent
     assert len(offsets) > 0
@@ -629,7 +644,7 @@ def test_pipeline_init_offline_shutter_matching(tmp_path, monkeypatch):
                                         match_method="both",
                                         fixed_slit_mode=False)
 
-    assert os.path.exists("NIRSpec_all_msa_transforms.fits")
+    assert os.path.exists(cache.path(cache.TRANSFORMS))
     assert not os.path.exists("input_catalogue_shutter_matches.fits")
 
     # Every catalogue match is kept, shutter matches only add to them
@@ -774,8 +789,8 @@ def test_pointing_transforms_visit_and_header(msa_transforms):
 @needs_msa
 def test_header_pointing_cache(tmp_path, monkeypatch, msa_transforms):
     monkeypatch.chdir(tmp_path)
-    os.mkdir("msa_files")
-    os.symlink(MSA_FILE, "msa_files/" + os.path.basename(MSA_FILE))
+    os.symlink(MSA_FILE, os.path.join(cache.msa_dir(),
+                                      os.path.basename(MSA_FILE)))
     exp = pd.DataFrame({"msametfl": [os.path.basename(MSA_FILE)]})
 
     # Pretend config 196 had no calibrators

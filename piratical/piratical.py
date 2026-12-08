@@ -41,6 +41,7 @@ from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     positive_source_ids, VIRTUAL_ID_OFFSET,
                                     get_current_l2_asn_files)
 from .detector_coverage import predict_detectors, DETECTORS
+from . import cache
 
 MATCH_METHODS = ["catalogue", "shutters", "both"]
 
@@ -147,8 +148,10 @@ class piratical_pipeline:
         output table is saved as input_catalogue_nirspec_observations.fits.
 
     force_mast_update : bool, optional
-        Forces the code to re-query MAST for exposures and re-download
-        MSA files rather than using previously saved versions.
+        Re-query MAST and rebuild the cached tables of exposures, MSA
+        sources and MSA astrometry from scratch (see cache_dir), rather
+        than only adding what's new. MSA files already in the cache aren't
+        downloaded again.
 
     skip_l1_pipeline : bool, optional
         Whether to skip the Level 1 pipeline processing and just download
@@ -262,6 +265,19 @@ class piratical_pipeline:
         remove_contaminated_backgrounds). Set to 0 to only check the
         shutter. Defaults to 0.5.
 
+    cache_dir : str, optional
+        Folder for the MSA files and the tables of all NIRSpec exposures,
+        MSA sources and MSA astrometry, which are shared between runs in
+        different directories. Defaults to the PIRATICAL_CACHE environment
+        variable if set, otherwise ~/.cache/piratical. When the cache was
+        last updated from MAST is printed when the pipeline is set up.
+
+    cache_update_days : float or None, optional
+        Update the cache from MAST (only adding what's new) when it's older
+        than this many days. If the update fails (e.g. with no internet
+        connection) the cached tables are used. None never updates it
+        unless force_mast_update is True. Defaults to 3.
+
     make_cutouts : bool, optional
         Option to make cutouts showing slit locations for each source.
 
@@ -303,7 +319,8 @@ class piratical_pipeline:
                  fixed_slits=True, fixed_slit_mode=True,
                  skip_empty_detectors=True,
                  remove_contaminated_backgrounds=False,
-                 contaminated_background_clearance=0.5):
+                 contaminated_background_clearance=0.5,
+                 cache_dir=None, cache_update_days=3):
 
         if match_method not in MATCH_METHODS:
             raise ValueError(f"match_method must be one of {MATCH_METHODS}")
@@ -353,24 +370,16 @@ class piratical_pipeline:
                     and col.upper() not in self.catalogue.colnames):
                 self.catalogue.rename_column(col, col.upper())
 
-        folders = ["msa_files", "uncal_files", "rate_files", "cal_files",
+        folders = ["uncal_files", "rate_files", "cal_files",
                    "s2d_files", "x1d_files", "plots"]
 
         for folder in folders:
             os.makedirs(folder, exist_ok=True)
 
-        self.all_exp = get_nirspec_archival_exposures(
-            force_mast_update=force_mast_update)
-
-        self.all_obj = get_nirspec_archival_objects(
-            force_mast_update=force_mast_update, all_exp=self.all_exp)
-
-        if self.match_method != "catalogue":
-            self.transforms = get_nirspec_msa_transforms(
-                self.all_exp, force_update=force_mast_update)
-
-        if self.fixed_slit_mode:
-            self.add_fixed_slit_mode_exposures(force_mast_update)
+        self.cache_update_days = cache_update_days
+        with cache.lock():
+            self.load_archive_tables(cache_dir, force_mast_update,
+                                     cache_update_days)
 
         self.get_input_catalogue_matches()
 
@@ -492,7 +501,7 @@ class piratical_pipeline:
         is_cat = (matched["match_method"] == "catalogue").to_numpy()
         msa_files = matched["msa_file"].astype(str).str.strip()
         for msa_file in np.unique(msa_files[is_cat]):
-            path = os.path.join("msa_files", msa_file)
+            path = os.path.join(cache.msa_dir(), msa_file)
             if not os.path.exists(path):
                 continue
             shut = fits.getdata(path, "SHUTTER_INFO")
@@ -674,11 +683,12 @@ class piratical_pipeline:
                               + " skipping cutout.")
                         continue
 
-                msa_paths = ["msa_files/" + path
+                msa_paths = [os.path.join(cache.msa_dir(), path)
                              for path in obj_match["msa_file"].tolist()]
                 msa_metadata_ids = obj_match["msa_metadata_id"].tolist()
                 plot_cutout(ID, self.catalogue, self.cutout_bg_path, msa_paths,
-                            msa_metadata_ids)
+                            msa_metadata_ids,
+                            transforms=getattr(self, "transforms", None))
 
         print("\nPiratical: table of NIRSpec observations for input catalogue "
               + "has been saved to", out_cat_name, "To download and reduce "
@@ -852,6 +862,74 @@ class piratical_pipeline:
 
         return matched.drop(columns=["input_index"])
 
+    def load_archive_tables(self, cache_dir, force_mast_update,
+                            max_age_days):
+        """ Load the tables of all public NIRSpec exposures, MSA sources,
+        MSA astrometry and fixed slit mode exposures from the cache (see
+        piratical.cache), updating them from MAST first if they're older
+        than max_age_days (only bringing in what's new) or rebuilding them
+        if force_mast_update is True. A scheduled update that fails (e.g.
+        with no internet connection) falls back on the cached tables. """
+
+        cache.set_cache_dir(cache_dir)
+        n_seeded = cache.seed_from_directory(".")
+        if n_seeded:
+            print(f"\nPiratical: added {n_seeded} MSA files and tables from "
+                  f"this directory to the cache at {cache.cache_dir()}, which "
+                  "piratical now uses instead.")
+
+        print("\n" + cache.describe(max_age_days))
+
+        def stale(name):
+            return force_mast_update or cache.needs_update(name,
+                                                           max_age_days)
+
+        update = stale(cache.EXPOSURES)
+        old_exp = None
+        if update and os.path.exists(cache.path(cache.EXPOSURES)):
+            old_exp = Table.read(cache.path(cache.EXPOSURES)).to_pandas()
+            old_exp = set(old_exp["fileSetName"].astype(str).str.strip())
+
+        if update:
+            print("Piratical: updating the cache from MAST...")
+        try:
+            self.all_exp = get_nirspec_archival_exposures(
+                force_mast_update=update)
+        except Exception as err:
+            if force_mast_update or old_exp is None:
+                raise
+            print(f"Piratical: couldn't update the cache from MAST "
+                  f"({type(err).__name__}: {err}), using the cached tables.")
+            update = False
+            self.all_exp = get_nirspec_archival_exposures()
+
+        # MSA files with new exposures need their sources merging again
+        changed = []
+        if update and old_exp is not None:
+            new = ~self.all_exp["fileSetName"].str.strip().isin(old_exp)
+            changed = self.all_exp.loc[new, "msametfl"].str.strip().unique()
+
+        self.all_obj = get_nirspec_archival_objects(
+            force_mast_update=force_mast_update, all_exp=self.all_exp,
+            update=update, changed_msa_files=changed)
+
+        if self.match_method != "catalogue":
+            self.transforms = get_nirspec_msa_transforms(
+                self.all_exp, force_update=force_mast_update)
+
+        if self.fixed_slit_mode:
+            fs_update = stale(cache.FIXED_SLIT_EXPOSURES)
+            try:
+                self.add_fixed_slit_mode_exposures(fs_update)
+            except Exception as err:
+                if (force_mast_update or not os.path.exists(
+                        cache.path(cache.FIXED_SLIT_EXPOSURES))):
+                    raise
+                print("Piratical: couldn't update the fixed slit exposures "
+                      f"from MAST ({type(err).__name__}: {err}), using the "
+                      "cached table.")
+                self.add_fixed_slit_mode_exposures(False)
+
     def add_fixed_slit_mode_exposures(self, force_mast_update=False):
         """ Load the fixed slit mode exposures and their sky transforms,
         and add them to the exposure table (all_exp), with their exposure
@@ -977,7 +1055,7 @@ class piratical_pipeline:
         for msa_file in self.req_msa_files:
             msa_file = msa_file.strip()
 
-            with fits.open("msa_files/" + msa_file) as msam:
+            with fits.open(os.path.join(cache.msa_dir(), msa_file)) as msam:
                 shut = msam[2].data
 
                 source_ids = positive_source_ids(shut["source_id"])
@@ -1482,7 +1560,8 @@ class piratical_pipeline:
         msa_files = self.req_msa_files
 
         for msa_file in msa_files:
-            shutil.copy("msa_files/" + msa_file, "uncal_files/" + msa_file)
+            shutil.copy(os.path.join(cache.msa_dir(), msa_file),
+                        "uncal_files/" + msa_file)
 
         if self.skip_l1_pipeline:
             return
@@ -1611,7 +1690,7 @@ class piratical_pipeline:
             return []
 
         print(f"\nPiratical: {len(failed)} level 2 association files from "
-              "NIRSpec_all_exposures.fits are no longer on MAST (the data "
+              "the cached exposure table are no longer on MAST (the data "
               "have probably been reprocessed since it was made, run with "
               "force_mast_update=True to update it). Looking up the "
               "current ones...\n")
@@ -1975,7 +2054,7 @@ class piratical_pipeline:
 
         def dithers(msa_file, metid):
             if (msa_file, metid) not in msa_dithers:
-                path = os.path.join("msa_files", msa_file)
+                path = os.path.join(cache.msa_dir(), msa_file)
                 if not os.path.exists(path):
                     return None
                 shut, _ = read_msa_tables(path)
@@ -2098,7 +2177,7 @@ class piratical_pipeline:
             observations = {k: sorted(v)
                             for k, v in sorted(observations.items())}
             for group in combinable_observation_groups(
-                    observations, msa_dir="msa_files", kept_dir="rate_files"):
+                    observations, kept_dir="rate_files"):
                 if len(group) > 1:
                     for k in group:
                         obs_groups[k] = sorted(group)

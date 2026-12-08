@@ -63,6 +63,7 @@ from astropy.io import fits
 from astropy.table import Table
 
 from .query_nirspec_archive import VIRTUAL_ID_OFFSET
+from . import cache
 
 __all__ = ["MSAShapeModel", "load_default_shape_model", "read_msa_tables",
            "get_calibrators", "learn_msa_shape_model",
@@ -452,7 +453,7 @@ def _edge_distance(dr, dc):
                     -np.hypot(np.minimum(dx, 0), np.minimum(dy, 0)))
 
 
-def match_to_open_shutters(ra, dec, transforms, msa_dir="msa_files",
+def match_to_open_shutters(ra, dec, transforms, msa_dir=None,
                            model=None, margin_mas=0., error_margin=0.,
                            ids=None):
     """ Find which sky positions fall inside the open area of open shutters
@@ -475,6 +476,7 @@ def match_to_open_shutters(ra, dec, transforms, msa_dir="msa_files",
 
     msa_dir : str, optional
         Directory containing the MSA files named in transforms.
+        Defaults to the piratical cache (see piratical.cache).
 
     model : MSAShapeModel, optional
         Defaults to the shape model shipped with piratical.
@@ -500,6 +502,9 @@ def match_to_open_shutters(ra, dec, transforms, msa_dir="msa_files",
     position matches an open shutter. edge_distance_mas is the distance
     inside the open area of the shutter (negative if on the bars).
     """
+
+    if msa_dir is None:
+        msa_dir = cache.msa_dir()
 
     from astropy.coordinates import SkyCoord
     import astropy.units as u
@@ -1049,7 +1054,7 @@ def observations_compatible(a, b, max_roll_deg=1., max_sep_arcsec=0.1):
     return True, ""
 
 
-def combinable_observation_groups(observations, msa_dir="msa_files",
+def combinable_observation_groups(observations, msa_dir=None,
                                   kept_dir=None, max_roll_deg=1.,
                                   max_sep_arcsec=0.1, model=None,
                                   verbose=True):
@@ -1063,7 +1068,8 @@ def combinable_observation_groups(observations, msa_dir="msa_files",
         combined.
 
     msa_dir : str, optional
-        Directory containing the full MSA files.
+        Directory containing the full MSA files. Defaults to the
+        piratical cache (see piratical.cache).
 
     kept_dir : str, optional
         Directory containing the cut down MSA files actually used for
@@ -1079,6 +1085,9 @@ def combinable_observation_groups(observations, msa_dir="msa_files",
     list of lists of keys, each list a group of observations to combine.
     Every key appears in exactly one group.
     """
+
+    if msa_dir is None:
+        msa_dir = cache.msa_dir()
 
     if model is None:
         model = load_default_shape_model()
@@ -1261,7 +1270,7 @@ def _apply_visit_correction(t_header, ref_header, ref_true, model):
                                   model)
 
 
-def pointing_transforms(transforms, s_regions, msa_dir="msa_files",
+def pointing_transforms(transforms, s_regions, msa_dir=None,
                         model=None, max_reference_offset=1.):
     """ Header pointing transforms for exposures without enough
     calibrators.
@@ -1287,6 +1296,9 @@ def pointing_transforms(transforms, s_regions, msa_dir="msa_files",
     pandas DataFrame of new transform rows, one per exposure, with
     astrometry "visit" or "header".
     """
+
+    if msa_dir is None:
+        msa_dir = cache.msa_dir()
 
     if model is None:
         model = load_default_shape_model()

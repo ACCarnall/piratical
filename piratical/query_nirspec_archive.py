@@ -14,6 +14,8 @@ except ImportError:
 from astropy.table import Table
 from astropy.time import Time
 
+from . import cache
+
 __all__ = ["get_nirspec_archival_exposures", "get_nirspec_archival_objects",
            "merge_msa_files", "download_mast_file", "decode_bytes",
            "positive_source_ids", "VIRTUAL_ID_OFFSET",
@@ -26,6 +28,11 @@ MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
 # Real source IDs in the archive go up to ~1.5e8, so 1e9 avoids collisions
 # whilst still fitting in the int32 source_id column of the MSA files.
 VIRTUAL_ID_OFFSET = 10**9
+
+# Version of the MSA astrometry fit (msa_geometry.fit_exposure_transforms
+# and pointing_transforms). Increase it when the fit changes, so cached
+# transforms made by older versions are re-fitted.
+TRANSFORMS_VERSION = 1
 
 
 def positive_source_ids(source_ids):
@@ -102,15 +109,14 @@ def download_mast_file(filename, out_dir, timeout=60, progress=True):
 
 def get_nirspec_archival_exposures(force_mast_update=False):
     """
-    Pulls all public NIRSpec MSA exposures from MAST and saves the catalogue to
-    a fits file.
+    Table of all public NIRSpec MSA exposures, from the cache (see
+    piratical.cache) or, if force_mast_update is True or it isn't cached,
+    a new MAST query which is saved to the cache.
     """
 
-    if os.path.exists("NIRSpec_all_exposures.fits") and not force_mast_update:
-        print("\nPiratical: NIRSpec_all_exposures.fits exists, skipping MAST "
-              "query. To pull new MAST obs set force_mast_update=True.")
+    out_name = cache.path(cache.EXPOSURES)
 
-    else:
+    if force_mast_update or not os.path.exists(out_name):
         from mastquery import jwst as jwst_mq
 
         print("\nPiratical: querying MAST for all NIRSpec exposures...")
@@ -138,10 +144,10 @@ def get_nirspec_archival_exposures(force_mast_update=False):
                                   + res["msametid"].astype(str))
 
         # Save to file and load again to make formatting identical
-        Table.from_pandas(res).write("NIRSpec_all_exposures.fits",
-                                     overwrite=True)
+        cache.write_table(Table.from_pandas(res), cache.EXPOSURES)
+        cache.record_update(cache.EXPOSURES)
 
-    all_exp = Table.read("NIRSpec_all_exposures.fits").to_pandas()
+    all_exp = Table.read(out_name).to_pandas()
 
     return decode_bytes(all_exp)
 
@@ -205,58 +211,86 @@ def merge_msa_files(msa_files, all_exp):
     return all_obj.reset_index(drop=True)
 
 
-def get_nirspec_archival_objects(force_mast_update=False, all_exp=None):
+def get_nirspec_archival_objects(force_mast_update=False, all_exp=None,
+                                 update=None, changed_msa_files=()):
     """
-    Pulls all public NIRSpec MSA files from MAST, then merges the object tables
-    to produce a catalogue of all unique sources observed by NIRSpec in public
-    MSA programmes.
+    Catalogue of all sources observed by NIRSpec in public MSA programmes
+    (one row per source per exposure), made by merging the source tables
+    of the MSA files with the exposure table. Read from the cache (see
+    piratical.cache) unless it's being updated.
 
     Parameters
     ----------
     force_mast_update : bool, optional
-        Rebuild NIRSpec_all_objects.fits even if it already exists. Also
-        re-queries MAST for the exposure table unless all_exp is given.
+        Rebuild the table from all the MSA files, downloading any missing
+        from the cache. Also re-queries MAST for the exposure table unless
+        all_exp is given.
 
     all_exp : pandas DataFrame, optional
         Exposure table from get_nirspec_archival_exposures, pass this to
         avoid querying MAST a second time.
+
+    update : bool, optional
+        Bring the cached table up to date with all_exp: download MSA files
+        not yet in the cache and merge those (and changed_msa_files, whose
+        exposures have changed) into the table. Defaults to
+        force_mast_update.
+
+    changed_msa_files : iterable, optional
+        MSA files whose rows should be re-made when updating, e.g. those
+        with new exposures.
     """
 
-    os.makedirs("msa_files", exist_ok=True)
+    if update is None:
+        update = force_mast_update
 
     if all_exp is None:
         all_exp = get_nirspec_archival_exposures(
             force_mast_update=force_mast_update)
 
-    if os.path.exists("NIRSpec_all_objects.fits") and not force_mast_update:
-        print("\nPiratical: NIRSpec_all_objects.fits exists, skipping MSA "
-              "download. To re-process MSA files set force_mast_update=True.")
+    out_name = cache.path(cache.OBJECTS)
+    rebuild = force_mast_update or not os.path.exists(out_name)
 
-    else:
+    if rebuild or update:
         # Get list of unique msa metafiles
-        msa_files = all_exp["msametfl"].drop_duplicates().values
+        msa_files = [f for f in all_exp["msametfl"].astype(str).str.strip()
+                     .drop_duplicates().values if f]
 
-        print("\nPiratical: downloading MSA files from MAST...\n")
+        old = None
+        if not rebuild:
+            old = decode_bytes(Table.read(out_name).to_pandas())
+            todo = (set(msa_files) - set(old["msa_file"])
+                    | set(changed_msa_files))
+            todo = [f for f in msa_files if f in todo]
+        else:
+            todo = msa_files
 
-        # Pull all msa metafiles from MAST
+        # Pull msa metafiles not already in the cache from MAST
+        missing = [f for f in todo
+                   if not os.path.exists(os.path.join(cache.msa_dir(), f))]
+        if missing:
+            print(f"\nPiratical: downloading {len(missing)} MSA files from "
+                  "MAST...\n")
         available = []
-        for i in range(len(msa_files)):
-            if not os.path.exists("msa_files/" + msa_files[i]):
-                print("Downloading metafile", i + 1, "of", len(msa_files))
+        for f in todo:
+            if download_mast_file(f, cache.msa_dir(), progress=False):
+                available.append(os.path.join(cache.msa_dir(), f))
 
-            if download_mast_file(msa_files[i], "msa_files"):
-                available.append("msa_files/" + msa_files[i])
-
-        print("\nPiratical: processing MSA files...\n")
-
-        all_obj = merge_msa_files(available, all_exp)
-
-        Table.from_pandas(all_obj).write("NIRSpec_all_objects.fits",
-                                         overwrite=True)
+        if available or rebuild:
+            print(f"\nPiratical: processing {len(available)} MSA files...\n")
+            new = (decode_bytes(merge_msa_files(available, all_exp))
+                   if available else None)
+            if old is not None:
+                done = {os.path.basename(f) for f in available}
+                old = old[~old["msa_file"].isin(done)]
+                new = pd.concat([old, new], ignore_index=True)
+            all_obj = new.reset_index(drop=True)
+            cache.write_table(Table.from_pandas(all_obj), cache.OBJECTS)
+        cache.record_update(cache.OBJECTS)
 
     # Always read back from file so the output is the same whether or not
     # the table was just created
-    all_obj = Table.read("NIRSpec_all_objects.fits").to_pandas()
+    all_obj = Table.read(out_name).to_pandas()
 
     return decode_bytes(all_obj)
 
@@ -386,19 +420,17 @@ def get_current_l2_asn_files(file_set_names, chunk_size=500):
     return res.drop_duplicates().reset_index(drop=True)
 
 
-def get_nirspec_fixed_slit_exposures(
-        force_mast_update=False,
-        out_name="NIRSpec_fixed_slit_exposures.fits"):
+def get_nirspec_fixed_slit_exposures(force_mast_update=False):
     """ Public NIRSpec fixed slit mode exposures (EXP_TYPE NRS_FIXEDSLIT),
     one row per exposure per detector, from their level 2b cal products,
     with the pointing information needed to place the fixed slits on the
     sky (see fixed_slits.fixed_slit_mode_transforms). The ta column says
-    whether the visit started with a target acquisition. Cached in
-    out_name (~2 MB). """
+    whether the visit started with a target acquisition. Read from the
+    cache (see piratical.cache, ~2 MB) unless force_mast_update is True or
+    it isn't cached. """
 
+    out_name = cache.path(cache.FIXED_SLIT_EXPOSURES)
     if os.path.exists(out_name) and not force_mast_update:
-        print(f"\nPiratical: {out_name} exists, skipping MAST query. To "
-              "pull new MAST obs set force_mast_update=True.")
         return decode_bytes(Table.read(out_name).to_pandas())
 
     print("\nPiratical: querying MAST for all NIRSpec fixed slit "
@@ -438,18 +470,20 @@ def get_nirspec_fixed_slit_exposures(
     res["patt_num"] = pd.to_numeric(res["patt_num"],
                                     errors="coerce").fillna(0).astype(int)
 
-    Table.from_pandas(res).write(out_name, overwrite=True)
+    cache.write_table(Table.from_pandas(res), cache.FIXED_SLIT_EXPOSURES)
+    cache.record_update(cache.FIXED_SLIT_EXPOSURES)
     return decode_bytes(Table.read(out_name).to_pandas())
 
 
 def get_nirspec_msa_transforms(all_exp, force_update=False,
-                               header_pointing=True,
-                               out_name="NIRSpec_all_msa_transforms.fits"):
+                               header_pointing=True):
     """ Fit the sky transform of every exposure in the MSA files listed in
     the exposure table (see msa_geometry.fit_exposure_transforms), caching
-    the result. MSA files are read from the msa_files directory, which
-    get_nirspec_archival_objects populates. Only MSA files which are not
-    already in the cached table are processed.
+    the result (see piratical.cache). MSA files are read from the cache,
+    which get_nirspec_archival_objects populates. Only MSA files which are
+    not already in the cached table are processed, unless force_update is
+    True or the table was made by a version of the fit other than
+    TRANSFORMS_VERSION.
 
     If header_pointing is True, exposures with too few listed sources for
     astrometry get transforms from their header pointing instead (see
@@ -458,9 +492,16 @@ def get_nirspec_msa_transforms(all_exp, force_update=False,
 
     from .msa_geometry import fit_exposure_transforms
 
+    out_name = cache.path(cache.TRANSFORMS)
     msa_files = [f for f in all_exp["msametfl"].astype(str).str.strip()
                  .drop_duplicates()
-                 if os.path.exists(os.path.join("msa_files", f))]
+                 if f and os.path.exists(os.path.join(cache.msa_dir(), f))]
+
+    version = cache.info(cache.TRANSFORMS, "version", TRANSFORMS_VERSION)
+    if os.path.exists(out_name) and version != TRANSFORMS_VERSION:
+        print("\nPiratical: the cached MSA astrometry was made by another "
+              "version of piratical, re-fitting it.")
+        force_update = True
 
     if os.path.exists(out_name) and not force_update:
         transforms = decode_bytes(Table.read(out_name).to_pandas())
@@ -473,7 +514,7 @@ def get_nirspec_msa_transforms(all_exp, force_update=False,
     if todo:
         print(f"\nPiratical: fitting MSA astrometry for {len(todo)} MSA "
               "files...")
-        new = fit_exposure_transforms([os.path.join("msa_files", f)
+        new = fit_exposure_transforms([os.path.join(cache.msa_dir(), f)
                                        for f in todo])
         new["msa_file"] = new["msa_file"].map(os.path.basename)
         new["pointing_checked"] = False
@@ -495,7 +536,8 @@ def get_nirspec_msa_transforms(all_exp, force_update=False,
         if "pointing_checked" in transforms.columns:
             transforms["pointing_checked"] = (
                 transforms["pointing_checked"].fillna(True).astype(bool))
-        Table.from_pandas(transforms).write(out_name, overwrite=True)
+        cache.write_table(Table.from_pandas(transforms), cache.TRANSFORMS)
+        cache.record_update(cache.TRANSFORMS, version=TRANSFORMS_VERSION)
         transforms = decode_bytes(Table.read(out_name).to_pandas())
 
     return transforms
@@ -525,7 +567,7 @@ def add_header_pointing_transforms(transforms, all_exp):
     query_files = sorted({f for f in exp_files if f[:13] in visits}
                          | set(need))
     query_files = [f for f in query_files
-                   if os.path.exists(os.path.join("msa_files", f))]
+                   if os.path.exists(os.path.join(cache.msa_dir(), f))]
 
     print(f"\nPiratical: {failed.sum()} exposures in {len(need)} MSA files "
           "have too few listed sources for astrometry, querying MAST for "
@@ -535,7 +577,8 @@ def add_header_pointing_transforms(transforms, all_exp):
     if s_regions is None:
         return transforms, False
 
-    new = pointing_transforms(transforms, s_regions)
+    new = pointing_transforms(transforms, s_regions,
+                              msa_dir=cache.msa_dir())
 
     # Only add rows for configurations not tried before
     todo_configs = set(zip(transforms.loc[failed, "msa_file"],

@@ -34,7 +34,7 @@ Useful options (see the ``piratical_pipeline`` docstring for all of them):
 - ``fixed_slits``, ``fixed_slit_mode``: search the fixed slits of MSA exposures and fixed slit mode observations (both default True).
 - ``combine_observations``: combine observations of the same pointing into one spectrum (default True).
 - ``remove_contaminated_backgrounds``: leave potentially contaminated nods out of background subtraction (default False).
-- ``force_mast_update=True``: re-query MAST rather than using the cached query results.
+- ``force_mast_update=True``: rebuild the cache (see below) from a new MAST query.
 
 
 Outputs
@@ -44,8 +44,7 @@ Outputs
 - ``s2d_files/``: 2D spectra, named ``<ID>_<grating>_<visit>_s2d.fits`` (e.g. ``12345_PRISM_jw03543001001_s2d.fits``), with ``s2d_sources.csv`` mapping each file to your source.
 - ``x1d_files/``: 1D spectra as text files of wavelength (Angstrom), flux and error (erg/s/cm^2/Angstrom).
 - ``plots/``: a plot of each 2D and 1D spectrum.
-- ``msa_files/``, ``uncal_files/``, ``rate_files/``, ``cal_files/``: downloaded and intermediate files.
-- ``NIRSpec_all_*.fits``: cached MAST query results, reused in later runs in the same directory.
+- ``uncal_files/``, ``rate_files/``, ``cal_files/``: downloaded and intermediate files (``rate_files/`` also holds the MSA files cut down to your sources).
 
 Main columns of the observations table:
 
@@ -55,6 +54,12 @@ Main columns of the observations table:
 - ``filebase``: the visit(s) of the spectrum, joined by ``+`` for combined observations.
 - ``slitlet_id``, ``msa``, ``fixed_slit``, ``fixed_slit_name``: where the spectrum comes from.
 - Quality flags, see below: ``shared_shutter``, ``background_potentially_contaminated``, ``no_sky_subtraction``.
+
+
+Cache
+-----
+
+The MSA files and the tables built from MAST queries of all public NIRSpec exposures, MSA sources and MSA astrometry (``NIRSpec_all_*.fits``) are the same for every catalogue, so they're kept in a cache folder shared by all your piratical runs, in any directory. It's ``~/.cache/piratical`` by default, or set the ``PIRATICAL_CACHE`` environment variable (or ``cache_dir`` option) to put it elsewhere. When the pipeline is set up it prints when the cache was last updated from MAST. The cache is updated automatically when it's more than 3 days old (``cache_update_days``), adding only new observations, or rebuilt from scratch with ``force_mast_update=True``. If an automatic update fails, e.g. with no internet connection, the cached tables are used. Several runs can share the cache at once: only one updates it at a time. The first run in a directory set up by an older version of piratical adds its MSA files and tables to the cache (if the cache doesn't have them yet), so they aren't downloaded again.
 
 
 How it works
@@ -101,4 +106,4 @@ A: To run the JWST pipeline you need to set some environment variables so the pi
 
 Q: Can I stop a run and restart it later?
 
-A: Yes. Re-running in the same directory reuses the cached MAST queries and skips files that are already downloaded (downloads are only saved once complete), but the level 2 and 3 pipelines are run again from the start.
+A: Yes. Re-running in the same directory reuses the cache and skips files that are already downloaded (downloads are only saved once complete), but the level 2 and 3 pipelines are run again from the start.

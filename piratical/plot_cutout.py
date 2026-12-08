@@ -1,7 +1,7 @@
+import os
+
 import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib as mpl
 from matplotlib.colors import Normalize
 
 from astropy.io import fits
@@ -10,94 +10,124 @@ from astropy.coordinates import SkyCoord
 from astropy.nddata import Cutout2D
 import astropy.units as u
 
-try:
-    from msaexp.msa import MSAMetafile
-    # pip install --no-deps msaexp grizli unik
-except ImportError:
-    MSAMetafile = None
+from .msa_geometry import (OPEN_FRACTION_ROW, OPEN_FRACTION_COL,
+                           _open_shutter_table, fit_exposure_transforms,
+                           load_default_shape_model, shutter_to_sky)
+
+COLORS = ["cyan", "magenta", "yellow", "lime", "orange", "red", "blue",
+          "purple", "green", "pink", "brown"]
+
+# Corners of the open area of a shutter, as offsets from its centre in
+# shutter rows and columns (closed loop for plotting)
+_ROW_OFFSETS = OPEN_FRACTION_ROW/2*np.array([-1, 1, 1, -1, -1])
+_COL_OFFSETS = OPEN_FRACTION_COL/2*np.array([-1, -1, 1, 1, -1])
 
 
-def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.):
-    if MSAMetafile is None:
-        raise ImportError("make_cutouts=True requires msaexp, install with "
-                          "pip install --no-deps msaexp grizli unik")
+def _exposure_transform(msa_path, msa_metadata_id, dithers, transforms,
+                        fitted, model):
+    """ Sky transform of the first dither position of an MSA configuration
+    with a good transform, from the transforms table if it has one, or
+    otherwise fitted to the MSA file's planned source positions. """
+    msa_file = os.path.basename(msa_path)
+
+    for table in (transforms, None):
+        if table is None:
+            if msa_path not in fitted:
+                fitted[msa_path] = fit_exposure_transforms([msa_path], model)
+            table = fitted[msa_path]
+
+        if len(table) == 0:
+            continue
+
+        ok = table[(table["msa_file"] == msa_file)
+                   & (table["msa_metadata_id"] == msa_metadata_id)
+                   & table["dither_point_index"].isin(dithers)
+                   & table["fit_ok"].astype(bool)]
+
+        if len(ok):
+            return ok.sort_values("dither_point_index").iloc[0]
+
+    return None
+
+
+def plot_cutout(ID, cat, mos_file, msa_paths, msa_metadata_ids, size=2.,
+                transforms=None, model=None):
+    """ Plot an image cutout around a source with the open areas of the
+    MSA shutters it was observed through overlaid.
+
+    Shutters are drawn for the first dither position of each MSA
+    configuration, using the exposure's sky transform from transforms (the
+    output of get_nirspec_msa_transforms or fit_exposure_transforms) if it
+    has one, otherwise fitting one to the MSA file. Configurations without
+    a good transform are left out. Saves cutouts/cutout_<ID>.pdf.
+    """
+
+    if model is None:
+        model = load_default_shape_model()
 
     mask = np.asarray(cat["ID"] == ID)
-    cat = cat.to_pandas()[mask]
+    ra, dec = (float(np.asarray(cat["RA"])[mask][0]),
+               float(np.asarray(cat["DEC"])[mask][0]))
+    coord = SkyCoord(ra*u.degree, dec*u.degree)
+
+    with fits.open(mos_file) as mos:
+        ext = 1 if mos[0].data is None else 0
+        cut = Cutout2D(mos[ext].data, coord, size*u.arcsec,
+                       wcs=WCS(mos[ext].header), copy=True)
+        wcs = cut.wcs
 
     fig = plt.figure(figsize=(2, 2))
     ax = plt.subplot()
 
-    # Start making the plot
-    coord = SkyCoord(cat["RA"].values[0]*u.degree,
-                     cat["DEC"].values[0]*u.degree)
+    ax.imshow(cut.data, cmap="binary_r", origin="lower",
+              norm=Normalize(vmin=np.nanpercentile(cut.data, 5),
+                             vmax=np.nanpercentile(cut.data, 98)), zorder=1)
 
-    with fits.open(mos_file) as mos:
-        if mos[0].data is None:
-            ext = 1
-        else:
-            ext = 0
+    # Shutters with any part of their open area in the cutout
+    max_sep = size/np.sqrt(2) + 0.5
 
-        wcs = WCS(mos[ext].header)
-        cut = Cutout2D(mos[ext].data, coord, size*u.arcsec, wcs=wcs,
-                       copy=True)
-        wcs = cut.wcs
+    configs = list(dict.fromkeys(zip(msa_paths, msa_metadata_ids)))
+    fitted = {}
 
-    ax.imshow(cut.data, cmap="binary_r",
-              norm=Normalize(vmin=np.percentile(cut.data, 5),
-                             vmax=np.percentile(cut.data, 98)), zorder=1)
+    for i, (msa_path, msa_metadata_id) in enumerate(configs):
+        shutters = _open_shutter_table(msa_path)
+        shutters = shutters[shutters["msa_metadata_id"] == msa_metadata_id]
 
-    colors = ["cyan", "magenta", "yellow", "lime", "orange", "red",
-              "blue", "purple", "green", "pink", "brown"]
+        t = _exposure_transform(msa_path, msa_metadata_id,
+                                shutters["dither_point_index"].unique(),
+                                transforms, fitted, model)
+        if t is None:
+            print(f"Piratical: no sky transform for {msa_path} "
+                  f"msa_metadata_id {msa_metadata_id}, so its shutters "
+                  f"aren't shown on the cutout of object {ID}.")
+            continue
 
-    for i in range(len(msa_paths)):
-        msa_path = msa_paths[i]
-        msametid = msa_metadata_ids[i]
-        # Load up the MSA file and restrict to shutters open for this grating
-        msam = MSAMetafile(msa_path)
+        sh = shutters[shutters["dither_point_index"]
+                      == t["dither_point_index"]]
 
-        obj_shutters = msam.regions_from_metafile(dither_point_index=1,
-                                                  as_string=False,
-                                                  msa_metadata_id=msametid)
-        n_slits = len(obj_shutters)
+        q = sh["shutter_quadrant"].values
+        row = sh["shutter_row"].values.astype(float)
+        col = sh["shutter_column"].values.astype(float)
 
-        # Pull the shutter edge location from the msa file with msaexp
-        polygons = []
-        leg = True
+        sra, sdec = shutter_to_sky(q, row, col, t, model)
+        near = (SkyCoord(sra*u.degree, sdec*u.degree)
+                .separation(coord).arcsec < max_sep)
 
-        for slit_index in range(n_slits):
-            ra_ind = np.array([2, 4, 6, 8, 2])
-            ra_slit = np.array([obj_shutters[slit_index].s_region.split()[ind]
-                                for ind in ra_ind]).astype(float)
+        label = f"{os.path.basename(msa_path)}_{msa_metadata_id}"
+        for k in np.flatnonzero(near):
+            cra, cdec = shutter_to_sky(np.full(5, q[k]),
+                                       row[k] + _ROW_OFFSETS,
+                                       col[k] + _COL_OFFSETS, t, model)
+            x, y = wcs.world_to_pixel(SkyCoord(cra*u.degree, cdec*u.degree))
+            ax.plot(x, y, lw=0.75, zorder=15, color=COLORS[i % len(COLORS)],
+                    label=label)
+            label = None
 
-            dec_ind = ra_ind + 1
-            dec_slit = np.array([obj_shutters[slit_index].s_region.split()[ind]
-                                 for ind in dec_ind]).astype(float)
-
-            ra_slit_pix = np.copy(ra_slit)
-            dec_slit_pix = np.copy(dec_slit)
-
-            if ((np.abs(np.mean(ra_slit) - cat["RA"].values[0]) < 1./3600)
-                and (np.abs(np.mean(dec_slit)
-                            - cat["DEC"].values[0]) < 1./3600)):
-
-                for e in range(5):
-                    coord = wcs.world_to_pixel(SkyCoord(ra_slit[e]*u.degree,
-                                                        dec_slit[e]*u.degree))
-                    ra_slit_pix[e], dec_slit_pix[e] = coord
-                if leg:
-                    label = (msa_path.split("/")[-1] + "_"
-                             + str(msametid))
-                    leg = False
-                else:
-                    label = None
-                ax.plot(ra_slit_pix, dec_slit_pix, lw=0.75, zorder=15,
-                        color=colors[i % len(colors)], label=label)
-
-            polygons.append(mpl.patches.Polygon(np.c_[ra_slit_pix,
-                                                      dec_slit_pix]))
+    # Keep the axes on the cutout when shutters extend past its edges
+    ax.set_xlim(-0.5, cut.data.shape[1] - 0.5)
+    ax.set_ylim(-0.5, cut.data.shape[0] - 0.5)
 
     ax.legend(bbox_to_anchor=(1.05, 1), fontsize=12, frameon=False)
 
-    plt.savefig("cutouts/cutout_" + str(ID) + ".pdf", bbox_inches="tight")
+    plt.savefig(f"cutouts/cutout_{ID}.pdf", bbox_inches="tight")
     plt.close(fig)

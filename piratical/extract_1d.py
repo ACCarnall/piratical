@@ -7,6 +7,8 @@ from scipy.optimize import minimize
 from astropy.io import fits
 from jwst import datamodels
 
+from . import cache
+
 
 def get_wavs(reduced):
     reducedsci = reduced.data
@@ -139,7 +141,7 @@ def _msa_slitlet_centres(msa_path, metid):
     return _MSA_SLITLET_CACHE[key]
 
 
-def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir="msa_files",
+def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir=None,
                             transforms=None, max_offset_arcsec=1.,
                             return_dither_mismatch=False):
     """ Header pointing errors (dra*cos(dec), ddec in degrees) of the
@@ -156,6 +158,9 @@ def header_pointing_offsets(s2d, cal_dir="cal_files", msa_dir="msa_files",
     pointing matches a different dither position from the one in its
     header, in which case the pipeline's planned source positions for it
     (source_xpos/ypos) come from the wrong dither. """
+
+    if msa_dir is None:
+        msa_dir = cache.msa_dir()
 
     from .msa_geometry import (fit_exposure_transforms, shutter_to_sky,
                                load_default_shape_model)
@@ -226,7 +231,7 @@ def _sky_y(s2d, ra, dec, wav):
 
 
 def predict_y_centroid(s2d_file, ra=None, dec=None, cal_dir="cal_files",
-                       msa_dir="msa_files", transforms=None):
+                       msa_dir=None, transforms=None):
     """ Predicted spatial pixel position of a source in an s2d file, at the
     median wavelength, from the MSA files rather than the data, so it
     works for sources too faint to see.
@@ -254,6 +259,9 @@ def predict_y_centroid(s2d_file, ra=None, dec=None, cal_dir="cal_files",
 
     Returns NaN if the position can't be computed or falls outside the 2D
     spectrum. """
+
+    if msa_dir is None:
+        msa_dir = cache.msa_dir()
 
     with datamodels.open(s2d_file) as s2d:
         ny, nx = s2d.data.shape
