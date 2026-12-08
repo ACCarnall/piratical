@@ -62,7 +62,8 @@ OBSERVATION_COLUMNS = [
     "program", "title", "proposal_pi", "RA_2", "DEC_2", "separation",
     "grating", "filter-pupil", "exptime", "match_method", "slitlet_id",
     "filebase", "msa", "fixed_slit", "fixed_slit_name", "n_nods",
-    "shared_shutter", "background_potentially_contaminated"]
+    "shared_shutter", "background_potentially_contaminated",
+    "no_sky_subtraction"]
 
 
 def cal_slit_id(h):
@@ -545,6 +546,7 @@ class piratical_pipeline:
         # e.g. with remove_contaminated_backgrounds, if every dither's
         # background nods are potentially contaminated
         flags, reduced = self.source_dither_flags(matched)
+        flags["no_sky_subtraction"] = self.no_sky_subtraction(matched)
         for k, v in flags.items():
             matched[k] = v
         if not np.all(reduced):
@@ -634,6 +636,13 @@ class piratical_pipeline:
         order = order.sort_values(cols, kind="stable").index
         matched = matched.iloc[order].reset_index(drop=True)
         Table.from_pandas(matched).write(out_cat_name, overwrite=True)
+
+        n_no_sky = int(matched["no_sky_subtraction"].sum())
+        if n_no_sky:
+            print(f"\nPiratical: {n_no_sky} of the {len(matched)} spectra "
+                  "include exposures with no other nods to subtract their "
+                  "background with, so aren't (fully) sky subtracted "
+                  "(no_sky_subtraction column).")
 
         # Code to make cutouts showing slit locations
         if self.make_cutouts:
@@ -2011,6 +2020,23 @@ class piratical_pipeline:
             out[i] = total.get(config, 0.)*frac
 
         return out, n_used
+
+    def no_sky_subtraction(self, matched):
+        """ Whether each row of matched is in an MSA configuration (or
+        fixed slit mode exposure sequence) with only one exposure in its
+        grating/filter, so its level 2 association has no other nods for
+        background subtraction and its spectrum isn't sky subtracted. """
+
+        exp = self.all_exp.drop_duplicates(subset="fileSetName")
+
+        def keys(df):
+            return (df["msa_file_met_id"].astype(str).str.strip() + "|"
+                    + df["grating"].astype(str).str.strip() + "|"
+                    + df["filter-pupil"].astype(str).str.strip())
+
+        n_exp = keys(exp).value_counts()
+        n = keys(matched).map(n_exp)
+        return (n == 1).values
 
     def source_dither_flags(self, matched):
         """ Whether the source of each row of matched has another source
