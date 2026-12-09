@@ -13,7 +13,7 @@ Quick start
 
 Install piratical (it needs the `jwst pipeline <https://github.com/spacetelescope/jwst>`_ and `mastquery <https://github.com/gbrammer/mastquery>`_) and set up `CRDS <https://jwst-pipeline.readthedocs.io/en/latest/jwst/user_documentation/reference_files_crds.html#crds-servers>`_ so the jwst pipeline can get its calibration files::
 
-    pip install .
+    pip install piratical
     export CRDS_SERVER_URL=https://jwst-crds.stsci.edu
     export CRDS_PATH=$HOME/crds_cache
 
