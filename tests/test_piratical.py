@@ -30,6 +30,9 @@ DATA_DIR = os.environ.get("PIRATICAL_TEST_DATA",
                                              "nirspec_pipeline"))
 CARNALL_DIR = os.path.join(DATA_DIR, "carnall2023b")
 
+# The real cache.needs_update, which the isolated_cache fixture replaces
+REAL_NEEDS_UPDATE = cache.needs_update
+
 
 @pytest.fixture(autouse=True)
 def no_detector_prediction(monkeypatch, request):
@@ -1432,3 +1435,26 @@ def test_predict_detectors_fixed_slit():
                                     ("G395H", "F290LP", {"NRS1", "NRS2"})]:
         assert predict_detectors([HAINLINE_MSA], 155, grating, filt,
                                  1286) == expected
+
+
+# ---------------------------------------------------------- visit status
+
+def test_bad_visits():
+    exp = pd.DataFrame({
+        "visitsta": ["SUCCESSFUL", "SUCCESSFUL", "FAILED", "", None],
+        "pcs_mode": ["FINEGUIDE", "COARSE", "FINEGUIDE", "", "MOVING"]})
+    bad, reasons = qna.bad_visits(exp)
+    assert list(bad) == [False, True, True, False, False]
+    assert reasons[1] == "pointing mode COARSE"
+    assert reasons[2] == "visit status FAILED"
+
+    # Tables cached without the status columns count as good
+    bad, _ = qna.bad_visits(pd.DataFrame({"fileSetName": ["a", "b"]}))
+    assert not bad.any()
+
+
+def test_old_exposure_tables_need_update():
+    Table({"fileSetName": ["a"]}).write(cache.path(cache.EXPOSURES))
+    assert REAL_NEEDS_UPDATE(cache.EXPOSURES, None)
+    cache.record_update(cache.EXPOSURES)
+    assert not REAL_NEEDS_UPDATE(cache.EXPOSURES, None)

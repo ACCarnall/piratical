@@ -34,6 +34,7 @@ Useful options (see the ``piratical_pipeline`` docstring for all of them):
 - ``fixed_slits``, ``fixed_slit_mode``: search the fixed slits of MSA exposures and fixed slit mode observations (both default True).
 - ``combine_observations``: combine observations of the same pointing into one spectrum (default True).
 - ``remove_contaminated_backgrounds``: leave potentially contaminated nods out of background subtraction (default False).
+- ``keep_bad_visits=True``: keep visits that didn't execute correctly (see below), which are otherwise left out.
 - ``force_mast_update=True``: rebuild the cache (see below) from a new MAST query.
 
 
@@ -53,7 +54,7 @@ Main columns of the observations table:
 - ``exptime``, ``n_nods``: exposure time and number of dither points (nods) the spectrum is made from.
 - ``filebase``: the visit(s) of the spectrum, joined by ``+`` for combined observations.
 - ``slitlet_id``, ``msa``, ``fixed_slit``, ``fixed_slit_name``: where the spectrum comes from.
-- Quality flags, see below: ``shared_shutter``, ``background_potentially_contaminated``, ``no_sky_subtraction``.
+- Quality flags, see below: ``shared_shutter``, ``background_potentially_contaminated``, ``no_sky_subtraction``, ``bad_visit``.
 
 
 Cache
@@ -72,6 +73,8 @@ How it works
 **Combining split observations.** Some programs split one pointing across several observations (e.g. CAPERS). These are combined into one 2D spectrum per source if they have the same program, grating/filter and roll angle (within 1 degree) and their shared sources are at the same positions. Combined products are named after all their visits, e.g. ``12345_PRISM_jw06368013001+jw06368068001_s2d.fits``.
 
 **Fixed slits.** Sources are also looked for in the S200A1, S200A2, S400A1 and S200B1 fixed slits of MSA exposures (IDs of 900000000 plus their catalogue row) and of fixed slit mode observations (where the slit is read out). Fixed slit mode slits are placed on the sky using the planned target position, good to ~20 mas after a target acquisition, otherwise a few tenths of an arcsec. Single-pointing visits where the slit rotation is ambiguous (~7% of exposures) are skipped.
+
+**Visits that didn't execute correctly.** Exposures from visits whose status (``VISITSTA`` header keyword) isn't ``SUCCESSFUL``, or which weren't taken while fine guiding (``PCS_MODE`` isn't ``FINEGUIDE``, e.g. after a failed guide star acquisition, so the slits may be off their targets), are left out of the observations table and aren't downloaded or reduced. Piratical prints which visits were left out. With ``keep_bad_visits=True`` they're kept and their spectra flagged ``bad_visit``.
 
 **Skipping empty detectors.** Piratical predicts which detector(s) the spectra of the cut down MSA files fall on and doesn't download or reduce the others (``skip_empty_detectors=True``). The prediction is cautious, so occasionally a detector with no spectra on it is still downloaded. Both detectors are always used for fixed slit mode.
 

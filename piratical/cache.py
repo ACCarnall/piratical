@@ -28,6 +28,11 @@ TRANSFORMS = "NIRSpec_all_msa_transforms.fits"
 FIXED_SLIT_EXPOSURES = "NIRSpec_fixed_slit_exposures.fits"
 TABLES = [EXPOSURES, OBJECTS, TRANSFORMS, FIXED_SLIT_EXPOSURES]
 
+# Versions of the exposure tables' contents (e.g. which columns they keep).
+# A cached table recorded with another version (or none) is updated from
+# MAST at the next run. Increase one when its columns change.
+TABLE_VERSIONS = {EXPOSURES: 2, FIXED_SLIT_EXPOSURES: 2}
+
 _cache_dir = None
 
 
@@ -99,15 +104,26 @@ def age_days(name):
     return (_now() - updated).total_seconds()/86400.
 
 
+def outdated(name):
+    """ Whether a cached table was made by a version of piratical whose
+    table has different contents (see TABLE_VERSIONS). """
+    return (name in TABLE_VERSIONS and os.path.exists(path(name))
+            and info(name, "version") != TABLE_VERSIONS[name])
+
+
 def needs_update(name, max_age_days):
-    """ Whether a cached table is missing or older than max_age_days. """
+    """ Whether a cached table is missing, older than max_age_days, or
+    made by a version of piratical with different table contents. """
     age = age_days(name)
-    return age is None or (max_age_days is not None and age > max_age_days)
+    return (age is None or outdated(name)
+            or (max_age_days is not None and age > max_age_days))
 
 
 def record_update(name, **extra):
     """ Record that a cached table has just been updated from MAST. """
     data = _read_info()
+    if name in TABLE_VERSIONS:
+        extra = {"version": TABLE_VERSIONS[name], **extra}
     data[name] = {"updated": _now().isoformat(timespec="seconds"), **extra}
     tmp = path(INFO_FILE) + f".{os.getpid()}.tmp"
     with open(tmp, "w") as f:

@@ -39,7 +39,8 @@ from .query_nirspec_archive import (get_nirspec_archival_exposures,
                                     get_nirspec_fixed_slit_exposures,
                                     download_mast_file, decode_bytes,
                                     positive_source_ids, VIRTUAL_ID_OFFSET,
-                                    get_current_l2_asn_files)
+                                    get_current_l2_asn_files, bad_visits,
+                                    VISIT_STATUS_COLUMNS)
 from .detector_coverage import predict_detectors, DETECTORS
 from . import cache
 
@@ -64,7 +65,7 @@ OBSERVATION_COLUMNS = [
     "grating", "filter-pupil", "exptime", "match_method", "slitlet_id",
     "filebase", "msa", "fixed_slit", "fixed_slit_name", "n_nods",
     "shared_shutter", "background_potentially_contaminated",
-    "no_sky_subtraction"]
+    "no_sky_subtraction", "bad_visit"]
 
 
 def cal_slit_id(h):
@@ -265,6 +266,15 @@ class piratical_pipeline:
         remove_contaminated_backgrounds). Set to 0 to only check the
         shutter. Defaults to 0.5.
 
+    keep_bad_visits : bool, optional
+        Visits which didn't execute correctly, i.e. whose visit status
+        (VISITSTA header keyword) isn't SUCCESSFUL or which weren't taken
+        while fine guiding (PCS_MODE isn't FINEGUIDE, e.g. after a failed
+        guide star acquisition, so the slits may be off their targets),
+        are left out of the observations table and aren't downloaded or
+        reduced, unless this is True. They are then kept and flagged
+        (bad_visit column of the observations table). Defaults to False.
+
     cache_dir : str, optional
         Folder for the MSA files and the tables of all NIRSpec exposures,
         MSA sources and MSA astrometry, which are shared between runs in
@@ -276,7 +286,9 @@ class piratical_pipeline:
         Update the cache from MAST (only adding what's new) when it's older
         than this many days. If the update fails (e.g. with no internet
         connection) the cached tables are used. None never updates it
-        unless force_mast_update is True. Defaults to 3.
+        unless force_mast_update is True, or the cached exposure tables
+        were made by an older version of piratical without the columns
+        this one needs. Defaults to 3.
 
     make_cutouts : bool, optional
         Option to make cutouts showing slit locations for each source.
@@ -320,7 +332,8 @@ class piratical_pipeline:
                  skip_empty_detectors=True,
                  remove_contaminated_backgrounds=False,
                  contaminated_background_clearance=0.5,
-                 cache_dir=None, cache_update_days=3):
+                 keep_bad_visits=False, cache_dir=None,
+                 cache_update_days=3):
 
         if match_method not in MATCH_METHODS:
             raise ValueError(f"match_method must be one of {MATCH_METHODS}")
@@ -336,6 +349,7 @@ class piratical_pipeline:
             remove_contaminated_backgrounds
         self.contaminated_background_clearance = \
             contaminated_background_clearance
+        self.keep_bad_visits = keep_bad_visits
         self.skip_l1_pipeline = skip_l1_pipeline
         self.force_mast_update = force_mast_update
         self.gratings = gratings
@@ -382,6 +396,7 @@ class piratical_pipeline:
                                      cache_update_days)
 
         self.get_input_catalogue_matches()
+        self.remove_bad_visits()
 
         # Figure out what uncal/rate, msa and l2_asn files are needed
         mask = np.isin(self.all_exp["msa_file_met_id"].str.strip().values,
@@ -489,6 +504,78 @@ class piratical_pipeline:
         matched["slitlet_id"] = self.catalogue_slitlet_ids(matched)
         self.matched = matched
 
+    def remove_bad_visits(self):
+        """ Flag the matches (rows of self.matched) whose MSA
+        configuration (or fixed slit mode exposure sequence) has exposures
+        from visits that didn't execute correctly (see
+        query_nirspec_archive.bad_visits) in a bad_visit column. Unless
+        keep_bad_visits is True, those exposures are then removed from the
+        exposure table, so they aren't downloaded or reduced, and matches
+        left with no exposures are removed. """
+
+        exp = self.all_exp
+        if "bad_visit" not in exp:
+            exp["bad_visit"], exp["bad_visit_reason"] = bad_visits(exp)
+        bad = exp["bad_visit"].astype(bool).values
+        configs = exp["msa_file_met_id"].astype(str).str.strip()
+        matched_configs = self.matched["msa_file_met_id"].astype(str)\
+            .str.strip()
+
+        if not any(c in exp for c in VISIT_STATUS_COLUMNS):
+            print("\nPiratical: the cached exposure table doesn't say which "
+                  "visits executed correctly (it was made by an older "
+                  "version of piratical and couldn't be updated from MAST), "
+                  "so no visits are checked.")
+
+        self.matched["bad_visit"] = matched_configs.isin(
+            set(configs[bad])).values
+        if not self.matched["bad_visit"].any():
+            return
+
+        # The bad exposures in the matched configurations, by visit
+        in_matched = bad & configs.isin(set(matched_configs)).values
+        visits = exp[in_matched].assign(
+            visit=exp["fileSetName"].astype(str).str.strip().str[:13])
+        visits = visits.drop_duplicates("visit")
+        summary = "; ".join(f"{v} ({r})" for v, r in
+                            zip(visits["visit"], visits["bad_visit_reason"]))
+        n_src = self.matched.loc[self.matched["bad_visit"], "ID_1"].nunique()
+
+        if self.keep_bad_visits:
+            print(f"\nPiratical: {n_src} input sources were observed in "
+                  f"{len(visits)} visits which didn't execute correctly, "
+                  "which are kept (keep_bad_visits=True) and flagged in the "
+                  f"bad_visit column of the observations table: {summary}")
+            return
+
+        # Keep matches in configurations with some good exposures, giving
+        # them the name of a good exposure (fileSetName gives the visit)
+        good_exp = exp[~bad].drop_duplicates("msa_file_met_id")
+        first_good = dict(zip(good_exp["msa_file_met_id"].astype(str)
+                              .str.strip(),
+                              good_exp["fileSetName"]))
+        keep = matched_configs.isin(set(first_good)).values
+        bad_names = set(exp.loc[bad, "fileSetName"].astype(str).str.strip())
+        rename = (self.matched["fileSetName"].astype(str).str.strip()
+                  .isin(bad_names).values & keep)
+        self.matched.loc[rename, "fileSetName"] = \
+            matched_configs[rename].map(first_good).values
+
+        print(f"\nPiratical: {n_src} input sources were observed in "
+              f"{len(visits)} visits which didn't execute correctly, whose "
+              "exposures are left out (set keep_bad_visits=True to keep "
+              f"them, flagged in the bad_visit column): {summary}.")
+
+        self.matched = self.matched[keep].reset_index(drop=True)
+        self.matched["bad_visit"] = False
+        self.all_exp = exp[~bad].reset_index(drop=True)
+
+        if len(self.matched) == 0:
+            raise Exception("All the NIRSpec observations found for the "
+                            "input catalogue sources are from visits which "
+                            "didn't execute correctly, set "
+                            "keep_bad_visits=True to use them anyway.")
+
     def catalogue_slitlet_ids(self, matched):
         """ Slitlet IDs of the catalogue matches (rows of matched), from
         the SHUTTER_INFO tables of their MSA files: the slitlet the MSA
@@ -556,6 +643,9 @@ class piratical_pipeline:
         # background nods are potentially contaminated
         flags, reduced = self.source_dither_flags(matched)
         flags["no_sky_subtraction"] = self.no_sky_subtraction(matched)
+        flags["bad_visit"] = (matched["bad_visit"].astype(bool).values
+                              if "bad_visit" in matched
+                              else np.zeros(len(matched), dtype=bool))
         for k, v in flags.items():
             matched[k] = v
         if not np.all(reduced):
@@ -930,6 +1020,9 @@ class piratical_pipeline:
                       "cached table.")
                 self.add_fixed_slit_mode_exposures(False)
 
+        self.all_exp["bad_visit"], self.all_exp["bad_visit_reason"] = \
+            bad_visits(self.all_exp)
+
     def add_fixed_slit_mode_exposures(self, force_mast_update=False):
         """ Load the fixed slit mode exposures and their sky transforms,
         and add them to the exposure table (all_exp), with their exposure
@@ -953,6 +1046,9 @@ class piratical_pipeline:
             "exptime": exp["exptime"],
             "msa_file_met_id": [fixed_slit_mode_config(f)
                                 for f in exp["fileSetName"]]})
+        for c in VISIT_STATUS_COLUMNS:
+            if c in self.fs_exp:
+                exp[c] = self.fs_exp.drop_duplicates("fileSetName")[c].values
 
         self.all_exp = pd.concat([self.all_exp, exp], ignore_index=True)
 

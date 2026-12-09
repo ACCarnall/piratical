@@ -20,7 +20,7 @@ __all__ = ["get_nirspec_archival_exposures", "get_nirspec_archival_objects",
            "merge_msa_files", "download_mast_file", "decode_bytes",
            "positive_source_ids", "VIRTUAL_ID_OFFSET",
            "get_nirspec_msa_transforms", "get_nirspec_fixed_slit_exposures",
-           "get_current_l2_asn_files"]
+           "get_current_l2_asn_files", "bad_visits", "VISIT_STATUS_COLUMNS"]
 
 MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
 
@@ -33,6 +33,47 @@ VIRTUAL_ID_OFFSET = 10**9
 # and pointing_transforms). Increase it when the fit changes, so cached
 # transforms made by older versions are re-fitted.
 TRANSFORMS_VERSION = 1
+
+# Header keywords (MAST NIRSpec table columns) saying whether a visit
+# executed correctly: the visit status, and the pointing control mode,
+# which is FINEGUIDE when guiding on a guide star as planned
+VISIT_STATUS_COLUMNS = ["visitsta", "pcs_mode"]
+GOOD_VISIT_STATUS = ["SUCCESSFUL"]
+GOOD_PCS_MODES = ["FINEGUIDE", "MOVING"]
+
+
+def bad_visits(exp):
+    """ Which exposures (rows of an exposure table) are from visits that
+    didn't execute correctly: a visit status (VISITSTA) other than
+    SUCCESSFUL, or a pointing control mode (PCS_MODE) other than fine
+    guiding (FINEGUIDE, or MOVING for moving targets), e.g. after a guide
+    star acquisition failed. Returns a boolean array, and a string array
+    of the reasons ("" for good exposures). Exposures whose status isn't
+    known (e.g. a table cached by an older version of piratical) count
+    as good. """
+
+    n = len(exp)
+
+    def column(name):
+        if name not in exp:
+            return np.full(n, "", dtype=object)
+        return exp[name].fillna("").astype(str).str.strip().str.upper()\
+            .replace("NAN", "").values
+
+    status, mode = column("visitsta"), column("pcs_mode")
+    bad_status = (status != "") & ~np.isin(status, GOOD_VISIT_STATUS)
+    bad_mode = (mode != "") & ~np.isin(mode, GOOD_PCS_MODES)
+
+    reasons = np.full(n, "", dtype=object)
+    for i in np.flatnonzero(bad_status | bad_mode):
+        why = []
+        if bad_status[i]:
+            why.append(f"visit status {status[i]}")
+        if bad_mode[i]:
+            why.append(f"pointing mode {mode[i]}")
+        reasons[i] = ", ".join(why)
+
+    return bad_status | bad_mode, reasons.astype(str)
 
 
 def positive_source_ids(source_ids):
@@ -136,8 +177,12 @@ def get_nirspec_archival_exposures(force_mast_update=False):
 
         # Cut to a sensible number of columns, the whole table is huge
         res = res[["fileSetName", "msametfl", "msametid", "grating", "title",
-                   "proposal_pi", "filter-pupil", "asntable", "exptime"]]
+                   "proposal_pi", "filter-pupil", "asntable", "exptime"]
+                  + [c for c in VISIT_STATUS_COLUMNS if c in res]]
         res = res.reset_index(drop=True)
+        for c in VISIT_STATUS_COLUMNS:
+            if c in res:
+                res[c] = res[c].fillna("").astype(str).str.strip()
 
         # Create joined column of msametfl + msa meta id for later merge
         res["msa_file_met_id"] = (res["msametfl"] + "_"
@@ -355,7 +400,8 @@ FS_EXPOSURE_COLUMNS = ["fileSetName", "detector", "exp_type", "subarray",
                        "fxd_slit", "grating", "filter", "targ_ra",
                        "targ_dec", "xoffset", "yoffset", "patt_num",
                        "gs_v3_pa", "s_region", "asntable", "title",
-                       "pi_name", "effexptm", "publicReleaseDate_mjd"]
+                       "pi_name", "effexptm",
+                       "publicReleaseDate_mjd"] + VISIT_STATUS_COLUMNS
 
 
 def _query_mast_nirspec(filters, columns, timeout=180, page_size=2000,
@@ -462,7 +508,7 @@ def get_nirspec_fixed_slit_exposures(force_mast_update=False):
     res = res.rename(columns={"pi_name": "proposal_pi",
                               "effexptm": "exptime"})
     for c in ["fxd_slit", "subarray", "s_region", "asntable", "title",
-              "proposal_pi", "filter", "grating"]:
+              "proposal_pi", "filter", "grating"] + VISIT_STATUS_COLUMNS:
         res[c] = res[c].fillna("").astype(str)
     for c in ["targ_ra", "targ_dec", "xoffset", "yoffset", "gs_v3_pa",
               "exptime"]:
