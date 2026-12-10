@@ -378,6 +378,20 @@ def rolling_extraction(wavs, spec2d, spec2d_err, full_result, half_width_pix,
     return spec1d
 
 
+def simple_extraction(wavs, spec2d, spec2d_err, weights_collapsed):
+    """ Optimal extraction with the same spatial profile (the fit to the
+    wavelength-collapsed profile) at every wavelength. """
+
+    weights = np.expand_dims(weights_collapsed, axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
+        extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
+        extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
+
+    return np.c_[wavs, extr, extr_err]
+
+
 def find_trace(spec2d, spec2d_err, y_guess, y_search=3, min_snr=10):
     """ Centroid of the most significant trace within y_search pixels of
     y_guess, or y_guess if there's no trace with a wavelength-collapsed
@@ -418,7 +432,7 @@ def find_trace(spec2d, spec2d_err, y_guess, y_search=3, min_snr=10):
 
 def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
                rolling_width_pix=51, out_dir="x1d_files", y_search=3,
-               y_search_snr=10):
+               y_search_snr=10, method="rolling"):
     """ Optimal extraction of a 1D spectrum from an s2d file.
 
     Parameters
@@ -449,11 +463,21 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
 
     rolling_width_pix : int, optional
         Width in pixels of the rolling window used to build the spatial
-        profile at each wavelength.
+        profile at each wavelength (method="rolling" only).
+
+    method : str, optional
+        "rolling" (default) builds the spatial profile at each wavelength
+        from the data within rolling_width_pix, falling back to the fit to
+        the wavelength-collapsed profile where the signal to noise is low.
+        "simple" uses the fit to the collapsed profile at all wavelengths.
 
     out_dir : str, optional
         Directory the 1D spectrum is saved to as a text file.
     """
+
+    if method not in ("rolling", "simple"):
+        raise ValueError(f"Unknown extraction method {method!r}, use "
+                         "'rolling' or 'simple'.")
 
     with datamodels.open(s2d_file) as reduced:
         photmjsr = reduced.meta.photometry.conversion_megajanskys
@@ -486,40 +510,6 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
         y_start = find_trace(spec2d, spec2d_err, y_centroid, y_search,
                              y_search_snr)
 
-    """
-    # Attempt to figure out y centroids from msa metafile
-    msametfl = reduced.meta.instrument.msa_metadata_file
-    msametid = reduced.meta.instrument.msa_metadata_id
-    shut = Table.read("rate_files/" + msametfl, hdu=2).to_pandas()
-    shut = shut.groupby(shut["dither_point_index"] == 1).get_group(True)
-    shut = shut.groupby(shut["msa_metadata_id"] == msametid).get_group(True)
-    print(shut["primary_source"].values)
-    filebase = s2d_file.split("_")[2] + "_" + s2d_file.split("_")[3]
-    mask = self.matched["fileSetName"].str.contains(filebase)
-    mask2 = shut["source_id"] == self.matched["source_id"][mask].values[0]
-    source_shut = shut.groupby(mask2).get_group(True)
-    if len(source_shut) > 1:
-        primary_mask = (source_shut["primary_source"] == "Y")
-        source_shut = source_shut.groupby(primary_mask).get_group(True)
-
-    obj_shut_col = source_shut["shutter_column"].values[0]
-    shut_col_min = np.min(shut["shutter_column"].values)
-
-    shutter_height_pix = (0.46+0.07)/0.1
-
-    n_shut = (obj_shut_col - shut_col_min)
-
-    if len(shut) < 3:
-        n_shut += 3 - len(shut)
-
-    #          + source_shut["estimated_source_in_shutter_y"].values[0]
-    print(n_shut, source_shut["estimated_source_in_shutter_y"].values[0])
-    y_start = (spec2d.shape[0] - 2 - (n_shut*shutter_height_pix + 0.7
-                + source_shut["estimated_source_in_shutter_y"].values[0]*4.6)
-    print("Initial guess for y centroid:", y_start)
-    input()
-    """
-
     # Fit the 1D extraction profile
     # Bounds on the centroid control how far it can stray from y_start
     y_bounds = (max(y_start - y_tolerance, 0),
@@ -532,22 +522,16 @@ def extract_1d(s2d_file, y_centroid=None, y_tolerance=1, y_max_width=2,
 
     y_mod = model(result["x"], x)
     weights_collapsed = y_mod/np.sum(y_mod)
-    spec1d = rolling_extraction(wavs, spec2d, spec2d_err, result,
-                                int((rolling_width_pix-1)/2),
-                                weights_collapsed)
+    if method == "rolling":
+        spec1d = rolling_extraction(wavs, spec2d, spec2d_err, result,
+                                    int((rolling_width_pix-1)/2),
+                                    weights_collapsed)
+    else:
+        spec1d = simple_extraction(wavs, spec2d, spec2d_err,
+                                   weights_collapsed)
     spec1d_mask = np.invert(np.isnan(spec1d[:, 1]))
     spec1d = spec1d[spec1d_mask, :]
 
-    """
-    # Simplest 1D extraction from Adam's old code
-    weights = np.expand_dims(y_mod/np.sum(y_mod), axis=1)
-    extr = np.nansum(weights*spec2d/spec2d_err**2, axis=0)
-    extr /= np.nansum(weights**2/spec2d_err**2, axis=0)
-    extr_err = np.sqrt(1./np.nansum(weights**2/spec2d_err**2, axis=0))
-    mask = (extr != 0.)
-    spec1d = np.c_[wavs, extr, extr_err]
-    spec1d = spec1d[mask, :]
-    """
     os.makedirs(out_dir, exist_ok=True)
     out_name = os.path.basename(s2d_file).replace("s2d.fits", "x1d.txt")
     np.savetxt(os.path.join(out_dir, out_name), spec1d)

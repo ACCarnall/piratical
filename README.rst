@@ -78,7 +78,7 @@ How it works
 
 **Skipping empty detectors.** Piratical predicts which detector(s) the spectra of the cut down MSA files fall on and doesn't download or reduce the others (``skip_empty_detectors=True``). The prediction is cautious, so occasionally a detector with no spectra on it is still downloaded. Both detectors are always used for fixed slit mode.
 
-**1D extraction.** 1D spectra are optimally extracted at the position each source is expected at in its 2D spectrum, from the MSA files, rather than at a trace found in the data, so faint sources aren't confused with noise or neighbours. If a significant trace (signal to noise of at least ``y_search_snr``, default 10) is within ``y_search`` pixels (default 3), it's used as the starting position instead, and the fit can move the centroid by up to ``y_tolerance`` pixels (default 1).
+**1D extraction.** 1D spectra are optimally extracted at the position each source is expected at in its 2D spectrum, from the MSA files, rather than at a trace found in the data, so faint sources aren't confused with noise or neighbours. If a significant trace (signal to noise of at least ``y_search_snr``, default 10) is within ``y_search`` pixels (default 3), it's used as the starting position instead, and the fit can move the centroid by up to ``y_tolerance`` pixels (default 1). By default the spatial profile is re-fitted along the spectrum in a rolling window (``rolling_width_pix``, default 51); ``method="simple"`` uses one profile, fitted to the wavelength-collapsed spectrum, at all wavelengths, e.g. ``extract_1d(s2d_file, method="simple")``.
 
 
 Background subtraction
