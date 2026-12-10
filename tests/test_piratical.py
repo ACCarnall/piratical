@@ -24,6 +24,7 @@ from piratical import query_nirspec_archive as qna
 from piratical.extract_1d import extract_1d, rolling_extraction
 from piratical import msa_geometry as mg
 from piratical import cache
+from piratical import msa_files, reduction
 
 DATA_DIR = os.environ.get("PIRATICAL_TEST_DATA",
                           os.path.expanduser("~/Documents/work/"
@@ -40,7 +41,8 @@ def no_detector_prediction(monkeypatch, request):
     need the network, so it's off (both detectors used) except in tests
     marked uses_detector_prediction. """
     if "uses_detector_prediction" not in request.keywords:
-        monkeypatch.setattr(pp, "predict_detectors", lambda *a, **k: None)
+        monkeypatch.setattr(msa_files, "predict_detectors",
+                            lambda *a, **k: None)
 MSA_FILE = os.path.join(DATA_DIR, "jw01212005001_01_msa.fits")
 
 needs_msa = pytest.mark.skipif(not os.path.exists(MSA_FILE),
@@ -330,7 +332,7 @@ def make_fake_l3_pipeline(tmp_path, monkeypatch):
         hdul[1].header["SLITID"] = 7
         hdul.writeto(os.path.join(output_dir, name + "_s2d.fits"))
 
-    monkeypatch.setattr(pp.Spec3Pipeline, "call", fake_spec3)
+    monkeypatch.setattr(reduction.Spec3Pipeline, "call", fake_spec3)
     return pipe
 
 
@@ -378,7 +380,8 @@ def test_l3_combines_compatible_observations(tmp_path, monkeypatch):
         seen.update(observations)
         return [sorted(observations)]
 
-    monkeypatch.setattr(pp, "combinable_observation_groups", fake_groups)
+    monkeypatch.setattr(reduction, "combinable_observation_groups",
+                        fake_groups)
 
     pipe.run_l3_pipeline()
     asn_files = sorted(f for f in os.listdir("cal_files")
@@ -1320,9 +1323,9 @@ def test_l2_asn_files_renamed_on_mast(tmp_path, monkeypatch):
         def run(self, asn):
             ran.append(os.path.basename(asn))
 
-    monkeypatch.setattr(pp, "download_mast_file", fake_download)
-    monkeypatch.setattr(pp, "get_current_l2_asn_files", fake_current)
-    monkeypatch.setattr(pp, "Spec2Pipeline", FakeSpec2)
+    monkeypatch.setattr(reduction, "download_mast_file", fake_download)
+    monkeypatch.setattr(reduction, "get_current_l2_asn_files", fake_current)
+    monkeypatch.setattr(reduction, "Spec2Pipeline", FakeSpec2)
 
     pipe.run_l2_pipeline()
     assert sorted(queried) == ["jw01286001001_11101_00001",
@@ -1360,7 +1363,7 @@ def test_drop_empty_detectors(tmp_path, monkeypatch, capsys):
         return {"PRISM": {"NRS1"}, "G395H": {"NRS1", "NRS2"},
                 "G140M": None}[grating]
 
-    monkeypatch.setattr(pp, "predict_detectors", fake_predict)
+    monkeypatch.setattr(msa_files, "predict_detectors", fake_predict)
     pipe.drop_empty_detectors(req_exp)
 
     assert pipe.uncal_files == [
@@ -1409,8 +1412,8 @@ def test_l2_skips_associations_of_dropped_detectors(tmp_path, monkeypatch):
         def run(self, asn):
             ran.append(os.path.basename(asn))
 
-    monkeypatch.setattr(pp, "download_mast_file", fake_download)
-    monkeypatch.setattr(pp, "Spec2Pipeline", FakeSpec2)
+    monkeypatch.setattr(reduction, "download_mast_file", fake_download)
+    monkeypatch.setattr(reduction, "Spec2Pipeline", FakeSpec2)
 
     pipe.run_l2_pipeline()
     assert ran == ["a_asn.json"]
